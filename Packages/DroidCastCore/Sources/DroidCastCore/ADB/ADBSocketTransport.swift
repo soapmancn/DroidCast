@@ -225,12 +225,20 @@ final class ADBSocketTransport: @unchecked Sendable {
                 continue
             }
 
+            // Drain any bytes already decrypted inside BoringSSL before blocking in poll()
+            if let ssl, CNIOBoringSSL_SSL_pending(ssl) > 0 {
+                if !readAvailable(&rxBuf, &closeError) {
+                    break
+                }
+                continue
+            }
+
             var pfds = [
                 pollfd(fd: fd, events: Int16(POLLIN) | (hasWrites ? Int16(POLLOUT) : 0), revents: 0),
                 pollfd(fd: wakeReadFD, events: Int16(POLLIN), revents: 0)
             ]
 
-            let rc = poll(&pfds, 2, -1)
+            let rc = poll(&pfds, 2, 200)
             if rc < 0 {
                 if errno == EINTR { continue }
                 closeError = ADBError.connectionFailed(String(cString: strerror(errno)))
@@ -253,8 +261,8 @@ final class ADBSocketTransport: @unchecked Sendable {
                 }
             }
 
-            // Read incoming data
-            if (pfds[0].revents & Int16(POLLIN)) != 0 {
+            // Read incoming data (or any records buffered by SSL_write during flushWrites)
+            if (pfds[0].revents & Int16(POLLIN)) != 0 || (ssl.map { CNIOBoringSSL_SSL_pending($0) > 0 } ?? false) {
                 if !readAvailable(&rxBuf, &closeError) {
                     break
                 }

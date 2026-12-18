@@ -32,6 +32,7 @@ public actor ScrcpySession {
     private var audioTask: Task<Void, Never>?
     private var controlTask: Task<Void, Never>?
     private var isStopped = false
+    private var shellExited = false
     private var lastServerLog = ""
 
     public init(connection: ADBConnection) {
@@ -71,6 +72,7 @@ public actor ScrcpySession {
             "max_size=\(maxSize)",
             "video_bit_rate=\(bitRate)",
             "max_fps=\(maxFps)",
+            "stay_awake=true",
             "cleanup=false",
             "send_dummy_byte=true",
             "send_device_meta=true",
@@ -88,6 +90,7 @@ public actor ScrcpySession {
         let shell = try await connection.openStream(destination: "shell:\(args.joined(separator: " "))")
         self.shellStream = shell
         self.lastServerLog = ""
+        self.shellExited = false
         self.shellLogTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
@@ -100,6 +103,7 @@ public actor ScrcpySession {
                     break
                 }
             }
+            await self?.markShellExited()
         }
 
         // 3. Connect video socket and read ONLY the 1 dummy byte first
@@ -107,7 +111,9 @@ public actor ScrcpySession {
         let socketDest = "localabstract:scrcpy_\(scidHex)"
         let vStream = try await openSocketWithRetry(destination: socketDest)
         self.videoStream = vStream
-        _ = try await vStream.readExact(1)
+        _ = try await withTimeout(seconds: 6, label: "等待视频通道响应超时") {
+            try await vStream.readExact(1)
+        }
 
         // 4. Connect audio socket (if enabled) BEFORE control socket (scrcpy accept order: video -> audio -> control)
         var aStream: ADBStream?
@@ -125,10 +131,13 @@ public actor ScrcpySession {
 
         // 6. Now read 64-byte device name + 12-byte video codec meta
         onStatus?("正在等待视频流元数据…")
-        let nameData = try await vStream.readExact(64)
+        let (nameData, codecMeta) = try await withTimeout(seconds: 6, label: "等待视频流元数据超时") {
+            let name = try await vStream.readExact(64)
+            let codec = try await vStream.readExact(12)
+            return (name, codec)
+        }
         let deviceName = String(data: nameData.prefix(while: { $0 != 0 }), encoding: .utf8) ?? "Android"
 
-        let codecMeta = try await vStream.readExact(12)
         let codecId = codecMeta.readUInt32BE(at: 0)
         let width = Int(codecMeta.readUInt32BE(at: 4))
         let height = Int(codecMeta.readUInt32BE(at: 8))
@@ -210,9 +219,30 @@ public actor ScrcpySession {
         }
     }
 
-    private func openSocketWithRetry(destination: String, maxAttempts: Int = 75) async throws -> ADBStream {
+    private func markShellExited() {
+        shellExited = true
+    }
+
+    private func withTimeout<T: Sendable>(seconds: TimeInterval, label: String, operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw ADBError.timeout(label)
+            }
+            let result = try await group.next()!
+            group.cancelAll()
+            return result
+        }
+    }
+
+    private func openSocketWithRetry(destination: String, maxAttempts: Int = 150) async throws -> ADBStream {
         var lastError: Error = ADBError.streamOpenFailed("Could not open \(destination)")
         for _ in 0..<maxAttempts {
+            if shellExited {
+                let detail = lastServerLog.trimmingCharacters(in: .whitespacesAndNewlines)
+                throw ADBError.streamOpenFailed(detail.isEmpty ? "scrcpy-server 已退出" : "scrcpy-server 启动失败: \(detail)")
+            }
             do {
                 return try await connection.openStream(destination: destination)
             } catch {
