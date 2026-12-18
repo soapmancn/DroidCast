@@ -62,7 +62,7 @@ struct DeviceListView: View {
                     .padding(.vertical, 4)
                 }
             }
-            .navigationTitle("DroidCast")
+            .navigationTitle("remote")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {

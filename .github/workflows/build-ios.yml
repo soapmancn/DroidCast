@@ -44,24 +44,26 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
-      - name: Package DroidCast.ipa
+      - name: Package remote.ipa
         run: |
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/DroidCast.app"
           test -d "$APP_PATH"
+          test -f "$APP_PATH/scrcpy-server"
+          ls -la "$APP_PATH"
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
-          (cd build && zip -qry DroidCast.ipa Payload)
-          ls -lh build/DroidCast.ipa
+          (cd build && zip -qry remote.ipa Payload)
+          ls -lh build/remote.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DroidCast-ipa
-          path: build/DroidCast.ipa
+          name: remote-ipa
+          path: build/remote.ipa
 
       - name: Create GitHub Release on tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: build/DroidCast.ipa
+          files: build/remote.ipa
           generate_release_notes: true
