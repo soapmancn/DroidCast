@@ -51,4 +51,10 @@ final class ADBPacketTests: XCTestCase {
         XCTAssertEqual(header.dataLength, 4)
         XCTAssertEqual(bytes.subdata(in: 24..<28).readUInt32LE(at: 0), 65_536)
     }
+
+    func testBannerFeatureParsing() {
+        XCTAssertTrue(ADBConnection.bannerSupportsFeature("device::ro.product.name=redmi;features=shell_v2,delayed_ack\0", feature: "delayed_ack"))
+        XCTAssertFalse(ADBConnection.bannerSupportsFeature("device::ro.product.name=redmi;features=shell_v2,delayed_ack\0", feature: "delayed_ack\0"))
+        XCTAssertFalse(ADBConnection.bannerSupportsFeature("device::ro.product.name=redmi", feature: "delayed_ack"))
+    }
 }

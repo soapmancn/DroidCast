@@ -67,9 +67,9 @@ public actor ADBConnection {
             }
         )
 
-        // Advertise delayed_ack so Android adbd enables burst streaming without per-packet RTT stalls
+        // Advertise delayed_ack without trailing NUL so AOSP adbd's std::string banner matches "delayed_ack" exactly
         statusHandler?("TCP 已连接，正在发送 ADB 握手…")
-        let banner = "host::features=delayed_ack\0"
+        let banner = "host::features=delayed_ack"
         let cnxn = ADBPacket(
             command: .cnxn,
             arg0: ADBConstants.protocolVersion,
@@ -94,8 +94,22 @@ public actor ADBConnection {
 
         statusHandler?("ADB 授权成功")
         self.deviceProperties = props
-        self.supportsDelayedAck = props.contains("delayed_ack")
+        self.supportsDelayedAck = Self.bannerSupportsFeature(props, feature: "delayed_ack")
         self.isConnected = true
+    }
+
+    static func bannerSupportsFeature(_ banner: String, feature: String) -> Bool {
+        let cleaned = banner.trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
+        let pieces = cleaned.split(separator: ":", omittingEmptySubsequences: false)
+        guard pieces.count > 2 else { return false }
+        for prop in pieces[2].split(separator: ";") {
+            let kv = prop.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 && kv[0] == "features" {
+                let features = kv[1].split(separator: ",").map(String.init)
+                return features.contains(feature)
+            }
+        }
+        return false
     }
 
     private func waitForCNXN() async throws -> String {
