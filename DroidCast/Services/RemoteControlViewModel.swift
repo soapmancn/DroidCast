@@ -48,7 +48,8 @@ final class RemoteControlViewModel: ObservableObject {
         maxSize: Int = 0,
         bitRate: Int = 12_000_000,
         maxFps: Int = 120,
-        enableAudio: Bool = true
+        enableAudio: Bool = true,
+        allowAutoRetry: Bool = true
     ) {
         disconnect()
         lastDevice = device
@@ -142,6 +143,21 @@ final class RemoteControlViewModel: ObservableObject {
                 }
             } catch {
                 if !Task.isCancelled {
+                    if allowAutoRetry && Self.shouldAutoRetryOnColdWake(error) {
+                        self.state = .connecting("设备唤醒中，正在自动重连…")
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                        if !Task.isCancelled {
+                            self.connect(
+                                to: device,
+                                maxSize: maxSize,
+                                bitRate: bitRate,
+                                maxFps: maxFps,
+                                enableAudio: enableAudio,
+                                allowAutoRetry: false
+                            )
+                        }
+                        return
+                    }
                     if case ADBError.tlsRequired = error {
                         self.isTLSPortError = true
                     } else if case ADBError.tlsPairingRequired = error {
@@ -150,6 +166,15 @@ final class RemoteControlViewModel: ObservableObject {
                     self.state = .error(error.localizedDescription)
                 }
             }
+        }
+    }
+
+    private static func shouldAutoRetryOnColdWake(_ error: Error) -> Bool {
+        switch error {
+        case ADBError.timeout, ADBError.streamClosed, ADBError.streamOpenFailed, ADBError.connectionClosed:
+            return true
+        default:
+            return false
         }
     }
 

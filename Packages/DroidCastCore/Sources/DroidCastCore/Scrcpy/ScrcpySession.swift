@@ -51,9 +51,11 @@ public actor ScrcpySession {
         enableAudio: Bool = true,
         onStatus: (@Sendable (String) -> Void)? = nil
     ) async throws -> AsyncStream<ScrcpySessionEvent> {
-        // 1. Push scrcpy-server.jar only if missing or size differs
-        let sizeStr = (try? await connection.shell("stat -c %s \(Self.serverRemotePath) 2>/dev/null || echo 0"))?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
+        // 1. Wake device, clean any zombie scrcpy-server, and check cached jar size (4s timeout)
+        let preCheckCmd = "pkill -f com.genymobile.scrcpy.Server 2>/dev/null; input keyevent KEYCODE_WAKEUP 2>/dev/null; stat -c %s \(Self.serverRemotePath) 2>/dev/null || echo 0"
+        let sizeStr = (try? await withTimeout(seconds: 4, label: "唤醒设备超时") { [connection] in
+            try await connection.shell(preCheckCmd)
+        })?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
         if Int(sizeStr) != serverBinary.count {
             onStatus?("正在推送投屏服务到手机…")
             let sync = ADBSyncClient(connection: connection)
@@ -244,7 +246,7 @@ public actor ScrcpySession {
                 throw ADBError.streamOpenFailed(detail.isEmpty ? "scrcpy-server 已退出" : "scrcpy-server 启动失败: \(detail)")
             }
             do {
-                return try await connection.openStream(destination: destination)
+                return try await connection.openStream(destination: destination, timeoutSeconds: 3)
             } catch {
                 lastError = error
                 try await Task.sleep(nanoseconds: 40_000_000) // 40ms

@@ -140,7 +140,7 @@ public actor ADBConnection {
         }
     }
 
-    public func openStream(destination: String) async throws -> ADBStream {
+    public func openStream(destination: String, timeoutSeconds: TimeInterval = 5) async throws -> ADBStream {
         guard isConnected else { throw ADBError.connectionClosed }
         let localId = nextLocalId
         nextLocalId &+= 1
@@ -149,23 +149,53 @@ public actor ADBConnection {
         var payload = destination.data(using: .utf8) ?? Data()
         payload.append(0)
 
-        let remoteId: UInt32 = try await withCheckedThrowingContinuation { cont in
-            pendingOpens[localId] = cont
-            Task {
-                do {
-                    let pkt = ADBPacket(command: .open, arg0: localId, arg1: 0, payload: payload)
-                    try await self.sendPacket(pkt)
-                } catch {
-                    if let c = self.pendingOpens.removeValue(forKey: localId) {
-                        c.resume(throwing: error)
+        let remoteId: UInt32 = try await withThrowingTaskGroup(of: UInt32.self) { group in
+            group.addTask {
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { cont in
+                        Task {
+                            await self.registerAndSendOpen(localId: localId, payload: payload, cont: cont)
+                        }
                     }
+                } onCancel: {
+                    Task { await self.cancelPendingOpen(localId: localId, error: CancellationError()) }
                 }
             }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                await self.cancelPendingOpen(localId: localId, error: ADBError.timeout("打开 ADB 流超时: \(destination)"))
+                throw ADBError.timeout("打开 ADB 流超时: \(destination)")
+            }
+            let rid = try await group.next()!
+            group.cancelAll()
+            return rid
         }
 
         let stream = ADBStream(localId: localId, remoteId: remoteId, connection: self)
         streams[localId] = stream
         return stream
+    }
+
+    private func registerAndSendOpen(localId: UInt32, payload: Data, cont: CheckedContinuation<UInt32, Error>) async {
+        guard isConnected else {
+            cont.resume(throwing: ADBError.connectionClosed)
+            return
+        }
+        pendingOpens[localId] = cont
+        do {
+            let pkt = ADBPacket(command: .open, arg0: localId, arg1: 0, payload: payload)
+            try await sendPacket(pkt)
+        } catch {
+            if let c = pendingOpens.removeValue(forKey: localId) {
+                c.resume(throwing: error)
+            }
+        }
+    }
+
+    private func cancelPendingOpen(localId: UInt32, error: Error) {
+        if let c = pendingOpens.removeValue(forKey: localId) {
+            c.resume(throwing: error)
+        }
     }
 
     public func shell(_ command: String) async throws -> String {

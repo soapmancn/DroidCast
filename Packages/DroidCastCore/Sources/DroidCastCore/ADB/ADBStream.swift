@@ -7,8 +7,8 @@ public actor ADBStream {
 
     private var buffer = Data()
     private var isClosed = false
-    private var readWaiters: [CheckedContinuation<Void, Error>] = []
-    private var okayWaiters: [CheckedContinuation<Void, Error>] = []
+    private var readWaiters: [(id: UUID, cont: CheckedContinuation<Void, Error>)] = []
+    private var okayWaiters: [(id: UUID, cont: CheckedContinuation<Void, Error>)] = []
     private var pendingOkayCount = 0
 
     init(localId: UInt32, remoteId: UInt32, connection: ADBConnection) {
@@ -26,7 +26,7 @@ public actor ADBStream {
     func didReceiveOkay() {
         if !okayWaiters.isEmpty {
             let waiter = okayWaiters.removeFirst()
-            waiter.resume()
+            waiter.cont.resume()
         } else {
             pendingOkayCount += 1
         }
@@ -38,12 +38,12 @@ public actor ADBStream {
         let waiters = readWaiters
         readWaiters.removeAll()
         for w in waiters {
-            w.resume(throwing: ADBError.streamClosed)
+            w.cont.resume(throwing: ADBError.streamClosed)
         }
         let okWaiters = okayWaiters
         okayWaiters.removeAll()
         for w in okWaiters {
-            w.resume(throwing: ADBError.streamClosed)
+            w.cont.resume(throwing: ADBError.streamClosed)
         }
     }
 
@@ -51,20 +51,49 @@ public actor ADBStream {
         let waiters = readWaiters
         readWaiters.removeAll()
         for w in waiters {
-            w.resume()
+            w.cont.resume()
         }
     }
 
-    /// Reads an exact number of bytes, suspending until available or throwing if stream closes early.
+    private func cancelReadWaiter(id: UUID) {
+        if let idx = readWaiters.firstIndex(where: { $0.id == id }) {
+            let entry = readWaiters.remove(at: idx)
+            entry.cont.resume(throwing: CancellationError())
+        }
+    }
+
+    private func cancelOkayWaiter(id: UUID) {
+        if let idx = okayWaiters.firstIndex(where: { $0.id == id }) {
+            let entry = okayWaiters.remove(at: idx)
+            entry.cont.resume(throwing: CancellationError())
+        }
+    }
+
+    private func waitForReadable() async throws {
+        try Task.checkCancellation()
+        let waiterId = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if !buffer.isEmpty || isClosed {
+                    cont.resume()
+                } else {
+                    readWaiters.append((waiterId, cont))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelReadWaiter(id: waiterId) }
+        }
+    }
+
+    /// Reads an exact number of bytes, suspending until available or throwing if stream closes/cancels early.
     public func readExact(_ count: Int) async throws -> Data {
         if count == 0 { return Data() }
         while buffer.count < count {
+            try Task.checkCancellation()
             if isClosed {
                 throw ADBError.streamClosed
             }
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                readWaiters.append(cont)
-            }
+            try await waitForReadable()
         }
         let chunk = buffer.prefix(count)
         buffer.removeFirst(count)
@@ -74,12 +103,11 @@ public actor ADBStream {
     /// Reads the next available chunk (returns empty Data on clean EOF).
     public func readAvailable() async throws -> Data {
         while buffer.isEmpty {
+            try Task.checkCancellation()
             if isClosed {
                 return Data()
             }
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                readWaiters.append(cont)
-            }
+            try await waitForReadable()
         }
         let chunk = buffer
         buffer.removeAll(keepingCapacity: true)
@@ -105,6 +133,7 @@ public actor ADBStream {
         let chunkSize = Int(min(ADBConstants.maxPayload, 64 * 1024))
         var offset = 0
         while offset < data.count {
+            try Task.checkCancellation()
             if isClosed { throw ADBError.streamClosed }
             let end = min(offset + chunkSize, data.count)
             let slice = data[offset..<end]
@@ -112,8 +141,20 @@ public actor ADBStream {
             if pendingOkayCount > 0 {
                 pendingOkayCount -= 1
             } else {
-                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                    okayWaiters.append(cont)
+                let waiterId = UUID()
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                        if pendingOkayCount > 0 {
+                            pendingOkayCount -= 1
+                            cont.resume()
+                        } else if isClosed {
+                            cont.resume(throwing: ADBError.streamClosed)
+                        } else {
+                            okayWaiters.append((waiterId, cont))
+                        }
+                    }
+                } onCancel: {
+                    Task { await self.cancelOkayWaiter(id: waiterId) }
                 }
             }
             offset = end
@@ -125,10 +166,10 @@ public actor ADBStream {
         isClosed = true
         let waiters = readWaiters
         readWaiters.removeAll()
-        for w in waiters { w.resume(throwing: ADBError.streamClosed) }
+        for w in waiters { w.cont.resume(throwing: ADBError.streamClosed) }
         let okWaiters = okayWaiters
         okayWaiters.removeAll()
-        for w in okWaiters { w.resume(throwing: ADBError.streamClosed) }
+        for w in okWaiters { w.cont.resume(throwing: ADBError.streamClosed) }
         await connection?.sendClose(localId: localId, remoteId: remoteId)
     }
 }
