@@ -78,7 +78,7 @@ final class LANDiscoveryService: ObservableObject {
         conn.start(queue: queue)
     }
 
-    private static func cleanHost(_ host: NWEndpoint.Host) -> String {
+    nonisolated private static func cleanHost(_ host: NWEndpoint.Host) -> String {
         switch host {
         case .ipv4(let addr):
             return "\(addr)".components(separatedBy: "%").first ?? "\(addr)"
