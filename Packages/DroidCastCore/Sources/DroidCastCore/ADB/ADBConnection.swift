@@ -19,6 +19,8 @@ public actor ADBConnection {
     private var receiveBuffer = Data()
     private var sentRSAPublicKey = false
     private var upgradedToTLS = false
+    private var readLoopTask: Task<Void, Never>?
+    private var incomingContinuation: AsyncStream<Data>.Continuation?
 
     public init(host: String, port: UInt16 = 5555, keyPair: ADBKeyPair) {
         self.host = host
@@ -37,14 +39,24 @@ public actor ADBConnection {
         let sock = ADBSocketTransport()
         self.transport = sock
 
+        let (stream, continuation) = AsyncStream.makeStream(of: Data.self)
+        self.incomingContinuation = continuation
+        self.readLoopTask?.cancel()
+        self.readLoopTask = Task { [weak self] in
+            for await chunk in stream {
+                await self?.processIncomingBytes(chunk)
+            }
+        }
+
         try await sock.start(
             host: host,
             port: port,
             timeoutSeconds: 15,
-            onData: { [weak self] data in
-                Task { await self?.processIncomingBytes(data) }
+            onData: { data in
+                continuation.yield(data)
             },
             onClose: { [weak self] err in
+                continuation.finish()
                 Task { await self?.handleDisconnect(error: err) }
             }
         )
@@ -104,6 +116,10 @@ public actor ADBConnection {
     }
 
     public func disconnect() {
+        incomingContinuation?.finish()
+        incomingContinuation = nil
+        readLoopTask?.cancel()
+        readLoopTask = nil
         transport?.close()
         transport = nil
         handleDisconnect(error: nil)

@@ -58,7 +58,11 @@ final class RemoteControlViewModel: ObservableObject {
                     maxSize: maxSize,
                     bitRate: bitRate,
                     maxFps: 60
-                )
+                ) { [weak self] status in
+                    Task { @MainActor in
+                        self?.state = .connecting(status)
+                    }
+                }
 
                 for await event in events {
                     if Task.isCancelled { break }

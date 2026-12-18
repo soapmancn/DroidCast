@@ -41,13 +41,16 @@ public actor ScrcpySession {
         serverBinary: Data,
         maxSize: Int = 1280,
         bitRate: Int = 4_000_000,
-        maxFps: Int = 60
+        maxFps: Int = 60,
+        onStatus: (@Sendable (String) -> Void)? = nil
     ) async throws -> AsyncStream<ScrcpySessionEvent> {
         // 1. Push scrcpy-server.jar to /data/local/tmp/scrcpy-server.jar
+        onStatus?("正在推送投屏服务到手机…")
         let sync = ADBSyncClient(connection: connection)
         try await sync.pushFile(data: serverBinary, remotePath: Self.serverRemotePath, mode: 0o100644)
 
         // 2. Launch scrcpy-server in background shell stream
+        onStatus?("正在启动 scrcpy-server…")
         let cmd = [
             "CLASSPATH=\(Self.serverRemotePath)",
             "app_process", "/", "com.genymobile.scrcpy.Server", Self.serverVersion,
@@ -69,13 +72,20 @@ public actor ScrcpySession {
         let shell = try await connection.openStream(destination: "shell:\(cmd)")
         self.shellStream = shell
 
-        // 3. Connect video socket (retry briefly while app_process initializes abstract socket)
+        // 3. Connect video socket and read ONLY the 1 dummy byte first
+        onStatus?("正在建立视频通道…")
         let socketDest = "localabstract:scrcpy_\(scidHex)"
         let vStream = try await openSocketWithRetry(destination: socketDest)
         self.videoStream = vStream
-
-        // 4. Read 1 dummy byte + 64-byte device name + 12-byte codec meta
         _ = try await vStream.readExact(1)
+
+        // 4. Connect control socket BEFORE reading device/codec meta (scrcpy-server waits for control socket first)
+        onStatus?("正在建立控制通道…")
+        let cStream = try await openSocketWithRetry(destination: socketDest)
+        self.controlStream = cStream
+
+        // 5. Now read 64-byte device name + 12-byte codec meta from video socket
+        onStatus?("正在等待视频流元数据…")
         let nameData = try await vStream.readExact(64)
         let deviceName = String(data: nameData.prefix(while: { $0 != 0 }), encoding: .utf8) ?? "Android"
 
@@ -84,10 +94,6 @@ public actor ScrcpySession {
         let width = Int(codecMeta.readUInt32BE(at: 4))
         let height = Int(codecMeta.readUInt32BE(at: 8))
         let config = ScrcpyVideoConfig(deviceName: deviceName, codecId: codecId, initialWidth: width, initialHeight: height)
-
-        // 5. Connect control socket
-        let cStream = try await openSocketWithRetry(destination: socketDest)
-        self.controlStream = cStream
 
         return AsyncStream { continuation in
             continuation.yield(.connected(config))

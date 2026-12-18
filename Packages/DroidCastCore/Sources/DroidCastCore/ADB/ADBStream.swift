@@ -9,6 +9,7 @@ public actor ADBStream {
     private var isClosed = false
     private var readWaiters: [CheckedContinuation<Void, Error>] = []
     private var okayWaiters: [CheckedContinuation<Void, Error>] = []
+    private var pendingOkayCount = 0
 
     init(localId: UInt32, remoteId: UInt32, connection: ADBConnection) {
         self.localId = localId
@@ -26,6 +27,8 @@ public actor ADBStream {
         if !okayWaiters.isEmpty {
             let waiter = okayWaiters.removeFirst()
             waiter.resume()
+        } else {
+            pendingOkayCount += 1
         }
     }
 
@@ -106,8 +109,12 @@ public actor ADBStream {
             let end = min(offset + chunkSize, data.count)
             let slice = data[offset..<end]
             try await connection.sendWrite(localId: localId, remoteId: remoteId, payload: Data(slice))
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                okayWaiters.append(cont)
+            if pendingOkayCount > 0 {
+                pendingOkayCount -= 1
+            } else {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    okayWaiters.append(cont)
+                }
             }
             offset = end
         }
