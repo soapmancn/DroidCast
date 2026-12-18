@@ -1,0 +1,133 @@
+import Foundation
+import Network
+import DroidCastCore
+
+@MainActor
+final class LANDiscoveryService: ObservableObject {
+    @Published private(set) var discoveredDevices: [DiscoveredDevice] = []
+    @Published var savedDevices: [DiscoveredDevice] = []
+    @Published private(set) var isScanning = false
+
+    private var browsers: [NWBrowser] = []
+    private let queue = DispatchQueue(label: "com.droidcast.lan.discovery")
+    private let savedKey = "com.droidcast.savedDevices"
+
+    init() {
+        loadSavedDevices()
+    }
+
+    func startScanning() {
+        stopScanning()
+        isScanning = true
+        discoveredDevices = []
+
+        let serviceTypes = ["_adb._tcp", "_adb-tls-connect._tcp"]
+        for type in serviceTypes {
+            let params = NWParameters()
+            params.includePeerToPeer = true
+            let browser = NWBrowser(for: .bonjour(type: type, domain: "local."), using: params)
+            browser.browseResultsChangedHandler = { [weak self] results, _ in
+                Task { @MainActor in
+                    self?.handleResults(results)
+                }
+            }
+            browser.start(queue: queue)
+            browsers.append(browser)
+        }
+    }
+
+    func stopScanning() {
+        for browser in browsers {
+            browser.cancel()
+        }
+        browsers.removeAll()
+        isScanning = false
+    }
+
+    private func handleResults(_ results: Set<NWBrowser.Result>) {
+        for result in results {
+            if case let .service(name, _, _, _) = result.endpoint {
+                resolveEndpoint(result.endpoint, displayName: name)
+            }
+        }
+    }
+
+    private func resolveEndpoint(_ endpoint: NWEndpoint, displayName: String) {
+        let conn = NWConnection(to: endpoint, using: .tcp)
+        conn.stateUpdateHandler = { [weak self] state in
+            if case .ready = state {
+                if let inner = conn.currentPath?.remoteEndpoint,
+                   case let .hostPort(host, port) = inner {
+                    let hostStr = Self.cleanHost(host)
+                    let portVal = port.rawValue
+                    Task { @MainActor in
+                        let dev = DiscoveredDevice(
+                            name: displayName,
+                            host: hostStr,
+                            port: portVal,
+                            isManual: false
+                        )
+                        self?.upsertDiscovered(dev)
+                    }
+                }
+                conn.cancel()
+            } else if case .failed = state {
+                conn.cancel()
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private static func cleanHost(_ host: NWEndpoint.Host) -> String {
+        switch host {
+        case .ipv4(let addr):
+            return "\(addr)".components(separatedBy: "%").first ?? "\(addr)"
+        case .ipv6(let addr):
+            return "\(addr)".components(separatedBy: "%").first ?? "\(addr)"
+        case .name(let name, _):
+            return name
+        @unknown default:
+            return "\(host)"
+        }
+    }
+
+    private func upsertDiscovered(_ device: DiscoveredDevice) {
+        if let idx = discoveredDevices.firstIndex(where: { $0.id == device.id }) {
+            discoveredDevices[idx] = device
+        } else {
+            discoveredDevices.append(device)
+        }
+    }
+
+    // MARK: - Saved Devices
+
+    func saveDevice(_ device: DiscoveredDevice) {
+        var updated = device
+        updated.lastConnected = Date()
+        if let idx = savedDevices.firstIndex(where: { $0.id == updated.id }) {
+            savedDevices[idx] = updated
+        } else {
+            savedDevices.insert(updated, at: 0)
+        }
+        persistSavedDevices()
+    }
+
+    func removeSavedDevice(at offsets: IndexSet) {
+        savedDevices.remove(atOffsets: offsets)
+        persistSavedDevices()
+    }
+
+    private func loadSavedDevices() {
+        guard let data = UserDefaults.standard.data(forKey: savedKey),
+              let decoded = try? JSONDecoder().decode([DiscoveredDevice].self, from: data) else {
+            return
+        }
+        savedDevices = decoded
+    }
+
+    private func persistSavedDevices() {
+        if let encoded = try? JSONEncoder().encode(savedDevices) {
+            UserDefaults.standard.set(encoded, forKey: savedKey)
+        }
+    }
+}

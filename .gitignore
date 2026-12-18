@@ -1,0 +1,12 @@
+.DS_Store
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+build/
+.build/
+Packages/DroidCastCore/.build/
+Packages/DroidCastCore/.swiftpm/
+*.ipa
+*.dSYM.zip
+*.dSYM
