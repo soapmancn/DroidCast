@@ -5,6 +5,7 @@ import DroidCastCore
 @MainActor
 final class LANDiscoveryService: ObservableObject {
     @Published private(set) var discoveredDevices: [DiscoveredDevice] = []
+    @Published private(set) var pairingDevices: [DiscoveredDevice] = []
     @Published var savedDevices: [DiscoveredDevice] = []
     @Published private(set) var isScanning = false
 
@@ -20,16 +21,18 @@ final class LANDiscoveryService: ObservableObject {
         stopScanning()
         isScanning = true
         discoveredDevices = []
+        pairingDevices = []
 
-        let serviceTypes = ["_adb._tcp", "_adb-tls-connect._tcp"]
+        let serviceTypes = ["_adb._tcp", "_adb-tls-connect._tcp", "_adb-tls-pairing._tcp"]
         for type in serviceTypes {
             let params = NWParameters()
             params.includePeerToPeer = true
             let browser = NWBrowser(for: .bonjour(type: type, domain: "local."), using: params)
             let isTLSService = (type == "_adb-tls-connect._tcp")
+            let isPairingService = (type == "_adb-tls-pairing._tcp")
             browser.browseResultsChangedHandler = { [weak self] results, _ in
                 Task { @MainActor in
-                    self?.handleResults(results, isTLS: isTLSService)
+                    self?.handleResults(results, isTLS: isTLSService, isPairing: isPairingService)
                 }
             }
             browser.start(queue: queue)
@@ -45,16 +48,23 @@ final class LANDiscoveryService: ObservableObject {
         isScanning = false
     }
 
-    private func handleResults(_ results: Set<NWBrowser.Result>, isTLS: Bool) {
+    private func handleResults(_ results: Set<NWBrowser.Result>, isTLS: Bool, isPairing: Bool) {
+        if isPairing && results.isEmpty {
+            pairingDevices = []
+        }
         for result in results {
             if case let .service(name, _, _, _) = result.endpoint {
-                resolveEndpoint(result.endpoint, displayName: name, isTLS: isTLS)
+                resolveEndpoint(result.endpoint, displayName: name, isTLS: isTLS, isPairing: isPairing)
             }
         }
     }
 
-    private func resolveEndpoint(_ endpoint: NWEndpoint, displayName: String, isTLS: Bool) {
-        let conn = NWConnection(to: endpoint, using: .tcp)
+    private func resolveEndpoint(_ endpoint: NWEndpoint, displayName: String, isTLS: Bool, isPairing: Bool) {
+        let params = NWParameters.tcp
+        if let ipOptions = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+            ipOptions.version = .v4
+        }
+        let conn = NWConnection(to: endpoint, using: params)
         conn.stateUpdateHandler = { [weak self] state in
             if case .ready = state {
                 if let inner = conn.currentPath?.remoteEndpoint,
@@ -69,7 +79,11 @@ final class LANDiscoveryService: ObservableObject {
                             isManual: false,
                             isTLS: isTLS
                         )
-                        self?.upsertDiscovered(dev)
+                        if isPairing {
+                            self?.upsertPairing(dev)
+                        } else {
+                            self?.upsertDiscovered(dev)
+                        }
                     }
                 }
                 conn.cancel()
@@ -98,6 +112,14 @@ final class LANDiscoveryService: ObservableObject {
             discoveredDevices[idx] = device
         } else {
             discoveredDevices.append(device)
+        }
+    }
+
+    private func upsertPairing(_ device: DiscoveredDevice) {
+        if let idx = pairingDevices.firstIndex(where: { $0.id == device.id }) {
+            pairingDevices[idx] = device
+        } else {
+            pairingDevices.append(device)
         }
     }
 

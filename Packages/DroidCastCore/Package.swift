@@ -13,9 +13,15 @@ let package = Package(
             targets: ["DroidCastCore"]
         )
     ],
+    dependencies: [
+        .package(url: "https://github.com/apple/swift-nio-ssl.git", "2.27.0"..<"2.32.0")
+    ],
     targets: [
         .target(
             name: "DroidCastCore",
+            dependencies: [
+                .product(name: "NIOSSL", package: "swift-nio-ssl")
+            ],
             path: "Sources/DroidCastCore"
         ),
         .testTarget(

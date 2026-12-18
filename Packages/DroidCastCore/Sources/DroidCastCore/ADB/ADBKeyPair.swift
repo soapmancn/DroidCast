@@ -69,6 +69,16 @@ public final class ADBKeyPair: @unchecked Sendable {
         return ADBKeyPair(privateKey: privateKey, publicKey: publicKey)
     }
 
+    /// Exports the RSA private key as PKCS#1 DER data.
+    public func exportPrivateKeyDER() throws -> Data {
+        var error: Unmanaged<CFError>?
+        guard let derData = SecKeyCopyExternalRepresentation(privateKey, &error) as Data? else {
+            let desc = error?.takeRetainedValue().localizedDescription ?? "Private key export failed"
+            throw ADBError.keyGenerationFailed(desc)
+        }
+        return derData
+    }
+
     /// Signs a 20-byte ADB AUTH token using raw PKCS#1 v1.5 SHA-1 DigestInfo (no double hashing).
     public func sign(token: Data) throws -> Data {
         var error: Unmanaged<CFError>?

@@ -7,6 +7,7 @@ struct DeviceListView: View {
 
     @State private var selectedDevice: DiscoveredDevice?
     @State private var showManualSheet = false
+    @State private var showPairingSheet = false
     @State private var manualHost = ""
     @State private var manualPort = "5555"
     @State private var manualName = ""
@@ -53,9 +54,9 @@ struct DeviceListView: View {
 
                 Section("Android 开启无线调试指南") {
                     VStack(alignment: .leading, spacing: 6) {
-                        Label("1. 在 Android 手机开启「开发者选项」→「无线调试」或「网络 ADB 调试」", systemImage: "1.circle")
-                        Label("2. 若使用传统 5555 端口（adb tcpip 5555），可直接自动发现或手动输入 IP:5555", systemImage: "2.circle")
-                        Label("3. 首次连接时，请在 Android 手机弹窗中勾选「一律允许」并确认", systemImage: "3.circle")
+                        Label("1. 在 Android 手机开启「开发者选项」→「无线调试」", systemImage: "1.circle")
+                        Label("2. 首次使用请点击右上角「配对」，在手机点「使用配对码配对设备」并输入 6 位配对码", systemImage: "2.circle")
+                        Label("3. 配对完成后，直接点击上方发现的设备即可投屏控制", systemImage: "3.circle")
                     }
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -82,10 +83,17 @@ struct DeviceListView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showManualSheet = true
-                    } label: {
-                        Image(systemName: "plus")
+                    HStack(spacing: 14) {
+                        Button {
+                            showPairingSheet = true
+                        } label: {
+                            Label("配对", systemImage: "key.fill")
+                        }
+                        Button {
+                            showManualSheet = true
+                        } label: {
+                            Image(systemName: "plus")
+                        }
                     }
                 }
             }
@@ -94,6 +102,9 @@ struct DeviceListView: View {
             }
             .sheet(isPresented: $showManualSheet) {
                 manualConnectSheet
+            }
+            .sheet(isPresented: $showPairingSheet) {
+                PairingSheet(discovery: discovery)
             }
             .fullScreenCover(item: $selectedDevice) { device in
                 RemoteScreenView(
@@ -128,12 +139,12 @@ struct DeviceListView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if device.isTLS {
-                            Text("TLS无线调试 · 建议用5555")
+                            Text("TLS 无线调试")
                                 .font(.caption2)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.18), in: Capsule())
-                                .foregroundStyle(.orange)
+                                .background(Color.accentColor.opacity(0.15), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
                         }
                     }
                 }

@@ -26,6 +26,7 @@
 	<array>
 		<string>_adb._tcp</string>
 		<string>_adb-tls-connect._tcp</string>
+		<string>_adb-tls-pairing._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>DroidCast needs local network access to discover and control Android devices over Wi-Fi ADB.</string>

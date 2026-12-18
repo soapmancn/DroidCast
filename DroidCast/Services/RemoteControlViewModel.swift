@@ -92,6 +92,8 @@ final class RemoteControlViewModel: ObservableObject {
                 if !Task.isCancelled {
                     if case ADBError.tlsRequired = error {
                         self.isTLSPortError = true
+                    } else if case ADBError.tlsPairingRequired = error {
+                        self.isTLSPortError = true
                     }
                     self.state = .error(error.localizedDescription)
                 }

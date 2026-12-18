@@ -90,6 +90,7 @@ public enum ADBError: Error, LocalizedError, Sendable {
     case invalidPacket(String)
     case authRejected
     case tlsRequired
+    case tlsPairingRequired
     case keyGenerationFailed(String)
     case streamClosed
     case streamOpenFailed(String)
@@ -102,7 +103,8 @@ public enum ADBError: Error, LocalizedError, Sendable {
         case .connectionClosed: return "ADB 连接已断开"
         case .invalidPacket(let msg): return "ADB 数据包异常: \(msg)"
         case .authRejected: return "ADB 授权被拒绝，请在 Android 手机上点击「允许调试」。"
-        case .tlsRequired: return "当前连接的是 Android 11+「无线调试」TLS 加密端口（需要配对码），暂不支持直连。请用电脑执行一次 `adb tcpip 5555`（或在开发者选项开启「网络 ADB 调试」），然后点击下方「改用 5555 端口连接」。"
+        case .tlsRequired: return "当前连接的是 Android 11+「无线调试」TLS 加密端口，正在尝试 TLS 握手。"
+        case .tlsPairingRequired: return "设备尚未与本机配对。请先点击右上角「配对」输入手机上的 6 位无线调试配对码完成配对，然后再连接。"
         case .keyGenerationFailed(let msg): return "ADB 密钥错误: \(msg)"
         case .streamClosed: return "ADB 数据流已关闭"
         case .streamOpenFailed(let msg): return "无法打开 ADB 数据流: \(msg)"

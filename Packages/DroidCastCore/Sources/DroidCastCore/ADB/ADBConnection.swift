@@ -1,5 +1,4 @@
 import Foundation
-import Network
 
 public actor ADBConnection {
     public let host: String
@@ -8,8 +7,7 @@ public actor ADBConnection {
     public private(set) var isConnected = false
 
     private let keyPair: ADBKeyPair
-    private var nwConnection: NWConnection?
-    private let queue = DispatchQueue(label: "com.droidcast.adb.connection")
+    private var transport: ADBSocketTransport?
 
     private var nextLocalId: UInt32 = 1
     private var streams: [UInt32: ADBStream] = [:]
@@ -19,8 +17,8 @@ public actor ADBConnection {
     private var statusHandler: (@Sendable (String) -> Void)?
 
     private var receiveBuffer = Data()
-    private var readLoopTask: Task<Void, Never>?
     private var sentRSAPublicKey = false
+    private var upgradedToTLS = false
 
     public init(host: String, port: UInt16 = 5555, keyPair: ADBKeyPair) {
         self.host = host
@@ -30,63 +28,26 @@ public actor ADBConnection {
 
     public func connect(timeoutSeconds: TimeInterval = 30, onStatus: (@Sendable (String) -> Void)? = nil) async throws {
         guard !isConnected else { return }
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
-            throw ADBError.connectionFailed("Invalid port \(port)")
-        }
         self.statusHandler = onStatus
         self.pendingHandshakeResult = nil
         self.sentRSAPublicKey = false
+        self.upgradedToTLS = false
+        self.receiveBuffer.removeAll(keepingCapacity: false)
 
-        let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.noDelay = true
-        let params = NWParameters(tls: nil, tcp: tcpOptions)
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
-        self.nwConnection = conn
+        let sock = ADBSocketTransport()
+        self.transport = sock
 
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            final class OnceGate: @unchecked Sendable {
-                private let lock = NSLock()
-                private var done = false
-                func enter() -> Bool {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    if done { return false }
-                    done = true
-                    return true
-                }
+        try await sock.start(
+            host: host,
+            port: port,
+            timeoutSeconds: 15,
+            onData: { [weak self] data in
+                Task { await self?.processIncomingBytes(data) }
+            },
+            onClose: { [weak self] err in
+                Task { await self?.handleDisconnect(error: err) }
             }
-            let gate = OnceGate()
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    guard gate.enter() else { return }
-                    conn.stateUpdateHandler = nil
-                    cont.resume()
-                case .failed(let err):
-                    guard gate.enter() else { return }
-                    conn.stateUpdateHandler = nil
-                    cont.resume(throwing: ADBError.connectionFailed(err.localizedDescription))
-                case .cancelled:
-                    guard gate.enter() else { return }
-                    conn.stateUpdateHandler = nil
-                    cont.resume(throwing: ADBError.connectionClosed)
-                default:
-                    break
-                }
-            }
-            conn.start(queue: queue)
-        }
-
-        // Replace state handler for ongoing connection drops
-        conn.stateUpdateHandler = { [weak self] state in
-            if case .failed = state {
-                Task { await self?.handleDisconnect() }
-            } else if case .cancelled = state {
-                Task { await self?.handleDisconnect() }
-            }
-        }
-
-        startReceiveLoop()
+        )
 
         // Send CNXN banner
         statusHandler?("TCP 已连接，正在发送 ADB 握手…")
@@ -99,14 +60,14 @@ public actor ADBConnection {
         )
         try await sendPacket(cnxn)
 
-        // Wait for CNXN response (with timeout for user RSA approval)
+        // Wait for CNXN response (with timeout for user RSA approval or TLS)
         let props = try await withThrowingTaskGroup(of: String.self) { group in
             group.addTask {
                 try await self.waitForCNXN()
             }
             group.addTask {
                 try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                throw ADBError.timeout("等待 Android 授权超时（请确认设备开启了 5555 端口或网络 ADB 调试）")
+                throw ADBError.timeout("等待 Android 授权超时")
             }
             let result = try await group.next()!
             group.cancelAll()
@@ -143,16 +104,15 @@ public actor ADBConnection {
     }
 
     public func disconnect() {
-        readLoopTask?.cancel()
-        readLoopTask = nil
-        nwConnection?.cancel()
-        nwConnection = nil
-        handleDisconnect()
+        transport?.close()
+        transport = nil
+        handleDisconnect(error: nil)
     }
 
-    private func handleDisconnect() {
+    private func handleDisconnect(error: Error?) {
         isConnected = false
-        completeHandshake(with: .failure(ADBError.connectionClosed))
+        let handshakeErr: Error = error ?? (upgradedToTLS ? ADBError.tlsPairingRequired : ADBError.connectionClosed)
+        completeHandshake(with: .failure(handshakeErr))
         for (_, cont) in pendingOpens {
             cont.resume(throwing: ADBError.connectionClosed)
         }
@@ -220,53 +180,10 @@ public actor ADBConnection {
     // MARK: - Packet I/O
 
     private func sendPacket(_ packet: ADBPacket) async throws {
-        guard let conn = nwConnection else {
+        guard let transport else {
             throw ADBError.connectionClosed
         }
-        let data = packet.serialize()
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            conn.send(content: data, completion: .contentProcessed { error in
-                if let error {
-                    cont.resume(throwing: ADBError.connectionFailed(error.localizedDescription))
-                } else {
-                    cont.resume()
-                }
-            })
-        }
-    }
-
-    private func startReceiveLoop() {
-        readLoopTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { break }
-                do {
-                    let chunk = try await self.receiveRawChunk()
-                    await self.processIncomingBytes(chunk)
-                } catch {
-                    await self.handleDisconnect()
-                    break
-                }
-            }
-        }
-    }
-
-    private func receiveRawChunk() async throws -> Data {
-        guard let conn = nwConnection else {
-            throw ADBError.connectionClosed
-        }
-        return try await withCheckedThrowingContinuation { cont in
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
-                if let error {
-                    cont.resume(throwing: ADBError.connectionFailed(error.localizedDescription))
-                } else if let data, !data.isEmpty {
-                    cont.resume(returning: data)
-                } else if isComplete {
-                    cont.resume(throwing: ADBError.connectionClosed)
-                } else {
-                    cont.resume(returning: Data())
-                }
-            }
-        }
+        transport.send(packet.serialize())
     }
 
     private func processIncomingBytes(_ chunk: Data) async {
@@ -285,7 +202,7 @@ public actor ADBConnection {
                 let packet = ADBPacket(command: header.command, arg0: header.arg0, arg1: header.arg1, payload: payload)
                 await handlePacket(packet)
             } catch {
-                handleDisconnect()
+                handleDisconnect(error: error)
                 return
             }
         }
@@ -298,8 +215,19 @@ public actor ADBConnection {
             completeHandshake(with: .success(props))
 
         case .stls:
-            completeHandshake(with: .failure(ADBError.tlsRequired))
-            disconnect()
+            do {
+                statusHandler?("正在进行 TLS 1.3 加密握手…")
+                upgradedToTLS = true
+                // Echo STLS back in plaintext, then immediately upgrade socket to TLS 1.3
+                try await sendPacket(ADBPacket(command: .stls, arg0: 0x0100_0000, arg1: 0))
+                guard let transport else { throw ADBError.connectionClosed }
+                let ctx = try ADBTLSContext(keyPair: keyPair)
+                try await transport.upgradeToTLS(context: ctx)
+                statusHandler?("TLS 握手成功，等待设备授权…")
+            } catch {
+                completeHandshake(with: .failure(error))
+                disconnect()
+            }
 
         case .auth:
             if packet.arg0 == ADBAuthType.token.rawValue {
