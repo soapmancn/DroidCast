@@ -8,6 +8,7 @@ public enum ADBCommand: UInt32, Sendable {
     case clse = 0x45534C43 // "CLSE"
     case wrte = 0x45545257 // "WRTE"
     case auth = 0x48545541 // "AUTH"
+    case stls = 0x534C5453 // "STLS"
 }
 
 public enum ADBAuthType: UInt32, Sendable {
@@ -18,7 +19,7 @@ public enum ADBAuthType: UInt32, Sendable {
 
 public enum ADBConstants {
     public static let protocolVersion: UInt32 = 0x0100_0001
-    public static let maxPayload: UInt32 = 1024 * 1024
+    public static let maxPayload: UInt32 = 256 * 1024
     public static let headerSize = 24
 }
 
@@ -88,6 +89,7 @@ public enum ADBError: Error, LocalizedError, Sendable {
     case connectionClosed
     case invalidPacket(String)
     case authRejected
+    case tlsRequired
     case keyGenerationFailed(String)
     case streamClosed
     case streamOpenFailed(String)
@@ -96,15 +98,16 @@ public enum ADBError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .connectionFailed(let msg): return "ADB connection failed: \(msg)"
-        case .connectionClosed: return "ADB connection closed"
-        case .invalidPacket(let msg): return "Invalid ADB packet: \(msg)"
-        case .authRejected: return "ADB authentication rejected. Please accept the USB/Wireless debugging prompt on your Android device."
-        case .keyGenerationFailed(let msg): return "ADB key error: \(msg)"
-        case .streamClosed: return "ADB stream closed"
-        case .streamOpenFailed(let msg): return "Failed to open ADB stream: \(msg)"
-        case .timeout(let msg): return "ADB timeout: \(msg)"
-        case .syncError(let msg): return "ADB sync error: \(msg)"
+        case .connectionFailed(let msg): return "ADB 连接失败: \(msg)"
+        case .connectionClosed: return "ADB 连接已断开"
+        case .invalidPacket(let msg): return "ADB 数据包异常: \(msg)"
+        case .authRejected: return "ADB 授权被拒绝，请在 Android 手机上点击「允许调试」。"
+        case .tlsRequired: return "当前连接的是 Android 11+「无线调试」TLS 加密端口（需要配对码），暂不支持直连。请用电脑执行一次 `adb tcpip 5555`（或在开发者选项开启「网络 ADB 调试」），然后点击下方「改用 5555 端口连接」。"
+        case .keyGenerationFailed(let msg): return "ADB 密钥错误: \(msg)"
+        case .streamClosed: return "ADB 数据流已关闭"
+        case .streamOpenFailed(let msg): return "无法打开 ADB 数据流: \(msg)"
+        case .timeout(let msg): return "ADB 超时: \(msg)"
+        case .syncError(let msg): return "ADB 文件传输错误: \(msg)"
         }
     }
 }

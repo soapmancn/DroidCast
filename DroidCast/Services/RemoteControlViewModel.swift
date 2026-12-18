@@ -17,6 +17,7 @@ final class RemoteControlViewModel: ObservableObject {
     @Published private(set) var videoSize: CGSize = CGSize(width: 1080, height: 2400)
     @Published var androidClipboard: String = ""
     @Published var isScreenOff = false
+    @Published private(set) var isTLSPortError = false
 
     let playerView = H264PlayerUIView()
 
@@ -27,6 +28,7 @@ final class RemoteControlViewModel: ObservableObject {
 
     func connect(to device: DiscoveredDevice, maxSize: Int = 1280, bitRate: Int = 4_000_000) {
         disconnect()
+        isTLSPortError = false
         deviceName = device.name
         state = .connecting("正在连接 \(device.addressDisplay)…")
 
@@ -41,8 +43,11 @@ final class RemoteControlViewModel: ObservableObject {
                 let conn = ADBConnection(host: device.host, port: device.port, keyPair: keyPair)
                 self.connection = conn
 
-                state = .connecting("ADB 握手中（首次连接请在手机上点击“允许调试”）…")
-                try await conn.connect(timeoutSeconds: 45)
+                try await conn.connect(timeoutSeconds: 45) { [weak self] status in
+                    Task { @MainActor in
+                        self?.state = .connecting(status)
+                    }
+                }
 
                 state = .connecting("正在启动投屏服务…")
                 let scrcpy = ScrcpySession(connection: conn)
@@ -85,6 +90,9 @@ final class RemoteControlViewModel: ObservableObject {
                 }
             } catch {
                 if !Task.isCancelled {
+                    if case ADBError.tlsRequired = error {
+                        self.isTLSPortError = true
+                    }
                     self.state = .error(error.localizedDescription)
                 }
             }

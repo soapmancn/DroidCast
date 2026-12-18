@@ -78,10 +78,23 @@ struct RemoteScreenView: View {
                     Button("返回") { onDismiss() }
                         .buttonStyle(.bordered)
                         .tint(.white)
-                    Button("重试") {
-                        viewModel.connect(to: device)
+                    if viewModel.isTLSPortError {
+                        Button("改用 5555 端口连接") {
+                            let fallback = DiscoveredDevice(
+                                name: device.name,
+                                host: device.host,
+                                port: 5555,
+                                isManual: true
+                            )
+                            viewModel.connect(to: fallback)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("重试") {
+                            viewModel.connect(to: device)
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
             }
             .padding(24)

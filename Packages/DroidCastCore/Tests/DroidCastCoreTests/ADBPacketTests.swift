@@ -32,4 +32,12 @@ final class ADBPacketTests: XCTestCase {
         bytes[20] ^= 0xFF
         XCTAssertThrowsError(try ADBPacket.parseHeader(bytes.prefix(24)))
     }
+
+    func testSTLSHeaderParsing() throws {
+        let packet = ADBPacket(command: .stls, arg0: ADBConstants.protocolVersion, arg1: 0)
+        let bytes = packet.serialize()
+        let parsed = try ADBPacket.parseHeader(bytes.prefix(24))
+        XCTAssertEqual(parsed.command, .stls)
+        XCTAssertEqual(parsed.dataLength, 0)
+    }
 }

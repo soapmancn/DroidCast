@@ -15,6 +15,8 @@ public actor ADBConnection {
     private var streams: [UInt32: ADBStream] = [:]
     private var pendingOpens: [UInt32: CheckedContinuation<UInt32, Error>] = [:]
     private var cnxnContinuation: CheckedContinuation<String, Error>?
+    private var pendingHandshakeResult: Result<String, Error>?
+    private var statusHandler: (@Sendable (String) -> Void)?
 
     private var receiveBuffer = Data()
     private var readLoopTask: Task<Void, Never>?
@@ -26,11 +28,14 @@ public actor ADBConnection {
         self.keyPair = keyPair
     }
 
-    public func connect(timeoutSeconds: TimeInterval = 30) async throws {
+    public func connect(timeoutSeconds: TimeInterval = 30, onStatus: (@Sendable (String) -> Void)? = nil) async throws {
         guard !isConnected else { return }
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw ADBError.connectionFailed("Invalid port \(port)")
         }
+        self.statusHandler = onStatus
+        self.pendingHandshakeResult = nil
+        self.sentRSAPublicKey = false
 
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
@@ -84,7 +89,8 @@ public actor ADBConnection {
         startReceiveLoop()
 
         // Send CNXN banner
-        let banner = "host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,apex,abb,fixed_push_symlink_timestamp,abb_exec,remount_shell,track_app,sendrecv_v2,sendrecv_v2_brotli,sendrecv_v2_lz4,sendrecv_v2_zstd,sendrecv_v2_dry_run_send,openscreen_mdns\0"
+        statusHandler?("TCP 已连接，正在发送 ADB 握手…")
+        let banner = "host::\0"
         let cnxn = ADBPacket(
             command: .cnxn,
             arg0: ADBConstants.protocolVersion,
@@ -100,20 +106,39 @@ public actor ADBConnection {
             }
             group.addTask {
                 try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                throw ADBError.timeout("Timed out waiting for ADB handshake/authorization")
+                throw ADBError.timeout("等待 Android 授权超时（请确认设备开启了 5555 端口或网络 ADB 调试）")
             }
             let result = try await group.next()!
             group.cancelAll()
             return result
         }
 
+        statusHandler?("ADB 授权成功")
         self.deviceProperties = props
         self.isConnected = true
     }
 
     private func waitForCNXN() async throws -> String {
-        try await withCheckedThrowingContinuation { cont in
-            self.cnxnContinuation = cont
+        if let pending = pendingHandshakeResult {
+            pendingHandshakeResult = nil
+            return try pending.get()
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            if let pending = pendingHandshakeResult {
+                pendingHandshakeResult = nil
+                cont.resume(with: pending)
+            } else {
+                self.cnxnContinuation = cont
+            }
+        }
+    }
+
+    private func completeHandshake(with result: Result<String, Error>) {
+        if let cont = cnxnContinuation {
+            cnxnContinuation = nil
+            cont.resume(with: result)
+        } else if pendingHandshakeResult == nil {
+            pendingHandshakeResult = result
         }
     }
 
@@ -127,10 +152,7 @@ public actor ADBConnection {
 
     private func handleDisconnect() {
         isConnected = false
-        if let cont = cnxnContinuation {
-            cnxnContinuation = nil
-            cont.resume(throwing: ADBError.connectionClosed)
-        }
+        completeHandshake(with: .failure(ADBError.connectionClosed))
         for (_, cont) in pendingOpens {
             cont.resume(throwing: ADBError.connectionClosed)
         }
@@ -273,29 +295,29 @@ public actor ADBConnection {
         switch packet.command {
         case .cnxn:
             let props = String(data: packet.payload, encoding: .utf8) ?? ""
-            if let cont = cnxnContinuation {
-                cnxnContinuation = nil
-                cont.resume(returning: props)
-            }
+            completeHandshake(with: .success(props))
+
+        case .stls:
+            completeHandshake(with: .failure(ADBError.tlsRequired))
+            disconnect()
 
         case .auth:
             if packet.arg0 == ADBAuthType.token.rawValue {
                 do {
                     if !sentRSAPublicKey {
                         sentRSAPublicKey = true
+                        statusHandler?("收到设备令牌，正在验证 RSA 密钥…")
                         let sig = try keyPair.sign(token: packet.payload)
                         let reply = ADBPacket(command: .auth, arg0: ADBAuthType.signature.rawValue, arg1: 0, payload: sig)
                         try await sendPacket(reply)
                     } else {
+                        statusHandler?("已发送公钥，请在 Android 手机上点击「允许调试」…")
                         let pub = try keyPair.adbPublicKeyPayload()
                         let reply = ADBPacket(command: .auth, arg0: ADBAuthType.rsaPublicKey.rawValue, arg1: 0, payload: pub)
                         try await sendPacket(reply)
                     }
                 } catch {
-                    if let cont = cnxnContinuation {
-                        cnxnContinuation = nil
-                        cont.resume(throwing: error)
-                    }
+                    completeHandshake(with: .failure(error))
                 }
             }
 

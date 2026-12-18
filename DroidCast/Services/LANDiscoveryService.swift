@@ -26,9 +26,10 @@ final class LANDiscoveryService: ObservableObject {
             let params = NWParameters()
             params.includePeerToPeer = true
             let browser = NWBrowser(for: .bonjour(type: type, domain: "local."), using: params)
+            let isTLSService = (type == "_adb-tls-connect._tcp")
             browser.browseResultsChangedHandler = { [weak self] results, _ in
                 Task { @MainActor in
-                    self?.handleResults(results)
+                    self?.handleResults(results, isTLS: isTLSService)
                 }
             }
             browser.start(queue: queue)
@@ -44,15 +45,15 @@ final class LANDiscoveryService: ObservableObject {
         isScanning = false
     }
 
-    private func handleResults(_ results: Set<NWBrowser.Result>) {
+    private func handleResults(_ results: Set<NWBrowser.Result>, isTLS: Bool) {
         for result in results {
             if case let .service(name, _, _, _) = result.endpoint {
-                resolveEndpoint(result.endpoint, displayName: name)
+                resolveEndpoint(result.endpoint, displayName: name, isTLS: isTLS)
             }
         }
     }
 
-    private func resolveEndpoint(_ endpoint: NWEndpoint, displayName: String) {
+    private func resolveEndpoint(_ endpoint: NWEndpoint, displayName: String, isTLS: Bool) {
         let conn = NWConnection(to: endpoint, using: .tcp)
         conn.stateUpdateHandler = { [weak self] state in
             if case .ready = state {
@@ -65,7 +66,8 @@ final class LANDiscoveryService: ObservableObject {
                             name: displayName,
                             host: hostStr,
                             port: portVal,
-                            isManual: false
+                            isManual: false,
+                            isTLS: isTLS
                         )
                         self?.upsertDiscovered(dev)
                     }

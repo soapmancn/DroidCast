@@ -123,9 +123,19 @@ struct DeviceListView: View {
                     Text(device.name)
                         .font(.headline)
                         .foregroundStyle(.primary)
-                    Text(device.addressDisplay)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text(device.addressDisplay)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if device.isTLS {
+                            Text("TLS无线调试 · 建议用5555")
+                                .font(.caption2)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.18), in: Capsule())
+                                .foregroundStyle(.orange)
+                        }
+                    }
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
