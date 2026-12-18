@@ -3,6 +3,30 @@ import SwiftUI
 import UIKit
 import DroidCastCore
 
+private final class AtomicTimestamp: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: CFAbsoluteTime = 0
+
+    func updateNow() {
+        lock.lock()
+        value = CFAbsoluteTimeGetCurrent()
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        value = 0
+        lock.unlock()
+    }
+
+    func get() -> CFAbsoluteTime {
+        lock.lock()
+        let v = value
+        lock.unlock()
+        return v
+    }
+}
+
 @MainActor
 final class RemoteControlViewModel: ObservableObject {
     enum ConnectionState: Equatable {
@@ -15,6 +39,7 @@ final class RemoteControlViewModel: ObservableObject {
     @Published private(set) var state: ConnectionState = .idle
     @Published private(set) var deviceName: String = "Android"
     @Published private(set) var videoSize: CGSize = CGSize(width: 1080, height: 2400)
+    @Published private(set) var currentFPS: Int = 0
     @Published var androidClipboard: String = ""
     @Published var isScreenOff = false
     @Published var isMuted = false
@@ -34,12 +59,16 @@ final class RemoteControlViewModel: ObservableObject {
     private var lastMaxSize: Int = 0
     private var lastBitRate: Int = 12_000_000
     private var lastMaxFps: Int = 120
+    private var lastVideoCodec: ScrcpyVideoCodec = .h264
     private var lastEnableAudio: Bool = true
-    private var lastFrameAt: Date?
+    private let lastFrameTimestamp = AtomicTimestamp()
 
     init() {
         playerView.onVideoSizeChanged = { [weak self] newSize in
             self?.videoSize = newSize
+        }
+        playerView.onFPSUpdated = { [weak self] fps in
+            self?.currentFPS = fps
         }
     }
 
@@ -48,6 +77,7 @@ final class RemoteControlViewModel: ObservableObject {
         maxSize: Int = 0,
         bitRate: Int = 12_000_000,
         maxFps: Int = 120,
+        videoCodec: ScrcpyVideoCodec = .h264,
         enableAudio: Bool = true,
         allowAutoRetry: Bool = true
     ) {
@@ -56,8 +86,11 @@ final class RemoteControlViewModel: ObservableObject {
         lastMaxSize = maxSize
         lastBitRate = bitRate
         lastMaxFps = maxFps
+        lastVideoCodec = videoCodec
         lastEnableAudio = enableAudio
-        lastFrameAt = nil
+        lastFrameTimestamp.reset()
+        currentFPS = 0
+        playerView.setCodec(videoCodec)
 
         isTLSPortError = false
         deviceName = device.name
@@ -93,17 +126,30 @@ final class RemoteControlViewModel: ObservableObject {
                     }
                 }
 
+                let player = self.playerView
+                let audio = self.audioPlayer
+                let frameClock = self.lastFrameTimestamp
+
                 let events = try await scrcpy.start(
                     serverBinary: serverData,
                     maxSize: maxSize,
                     bitRate: bitRate,
                     maxFps: maxFps,
-                    enableAudio: enableAudio
-                ) { [weak self] status in
-                    Task { @MainActor in
-                        self?.state = .connecting(status)
+                    videoCodec: videoCodec,
+                    enableAudio: enableAudio,
+                    onStatus: { [weak self] status in
+                        Task { @MainActor in
+                            self?.state = .connecting(status)
+                        }
+                    },
+                    onVideoFrame: { frame in
+                        frameClock.updateNow()
+                        player.enqueue(frame)
+                    },
+                    onAudioFrame: { pcm in
+                        audio.enqueuePCM16(pcm)
                     }
-                }
+                )
 
                 if enableAudio {
                     audioPlayer.setMuted(isMuted)
@@ -123,7 +169,7 @@ final class RemoteControlViewModel: ObservableObject {
                         self.state = .connected
 
                     case .videoFrame(let frame):
-                        self.lastFrameAt = Date()
+                        self.lastFrameTimestamp.updateNow()
                         self.playerView.enqueue(frame)
 
                     case .audioFrame(let pcm):
@@ -152,6 +198,7 @@ final class RemoteControlViewModel: ObservableObject {
                                 maxSize: maxSize,
                                 bitRate: bitRate,
                                 maxFps: maxFps,
+                                videoCodec: videoCodec,
                                 enableAudio: enableAudio,
                                 allowAutoRetry: false
                             )
@@ -187,20 +234,34 @@ final class RemoteControlViewModel: ObservableObject {
 
         switch state {
         case .error, .idle:
-            connect(to: device, maxSize: lastMaxSize, bitRate: lastBitRate, maxFps: lastMaxFps, enableAudio: lastEnableAudio)
+            connect(
+                to: device,
+                maxSize: lastMaxSize,
+                bitRate: lastBitRate,
+                maxFps: lastMaxFps,
+                videoCodec: lastVideoCodec,
+                enableAudio: lastEnableAudio
+            )
         case .connected:
-            let checkTime = Date()
+            let checkTime = CFAbsoluteTimeGetCurrent()
             if !isScreenOff {
                 sendControl(.setScreenPowerMode(.normal))
             }
             Task {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled else { return }
-                if let last = self.lastFrameAt, last >= checkTime {
+                if self.lastFrameTimestamp.get() >= checkTime {
                     return
                 }
                 if case .connected = self.state {
-                    self.connect(to: device, maxSize: self.lastMaxSize, bitRate: self.lastBitRate, maxFps: self.lastMaxFps, enableAudio: self.lastEnableAudio)
+                    self.connect(
+                        to: device,
+                        maxSize: self.lastMaxSize,
+                        bitRate: self.lastBitRate,
+                        maxFps: self.lastMaxFps,
+                        videoCodec: self.lastVideoCodec,
+                        enableAudio: self.lastEnableAudio
+                    )
                 }
             }
         case .connecting:
@@ -216,6 +277,7 @@ final class RemoteControlViewModel: ObservableObject {
         controlSenderTask?.cancel()
         controlSenderTask = nil
         audioPlayer.stop()
+        currentFPS = 0
 
         let currentSession = session
         let currentConn = connection

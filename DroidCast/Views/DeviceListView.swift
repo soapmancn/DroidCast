@@ -14,6 +14,7 @@ struct DeviceListView: View {
     @AppStorage("maxResolution") private var maxResolution = 0
     @AppStorage("bitRateMbps") private var bitRateMbps = 12
     @AppStorage("maxFps") private var maxFps = 120
+    @AppStorage("videoCodec") private var videoCodecRaw = ScrcpyVideoCodec.h264.rawValue
     @AppStorage("enableAudio") private var enableAudio = true
 
     var body: some View {
@@ -57,6 +58,10 @@ struct DeviceListView: View {
                         Text("60 FPS").tag(60)
                         Text("90 FPS").tag(90)
                         Text("120 FPS (流畅)").tag(120)
+                    }
+                    Picker("视频编码", selection: $videoCodecRaw) {
+                        Text("H.264 (兼容)").tag(ScrcpyVideoCodec.h264.rawValue)
+                        Text("H.265 (高清高刷)").tag(ScrcpyVideoCodec.h265.rawValue)
                     }
                     Toggle("声音传输 (Android → iPhone)", isOn: $enableAudio)
                 }
@@ -132,7 +137,8 @@ struct DeviceListView: View {
         Button {
             discovery.saveDevice(device)
             selectedDevice = device
-            viewModel.connect(to: device, maxSize: maxResolution, bitRate: bitRateMbps * 1_000_000, maxFps: maxFps, enableAudio: enableAudio)
+            let codec = ScrcpyVideoCodec(rawValue: videoCodecRaw) ?? .h264
+            viewModel.connect(to: device, maxSize: maxResolution, bitRate: bitRateMbps * 1_000_000, maxFps: maxFps, videoCodec: codec, enableAudio: enableAudio)
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "smartphone")
@@ -198,7 +204,8 @@ struct DeviceListView: View {
                         discovery.saveDevice(dev)
                         showManualSheet = false
                         selectedDevice = dev
-                        viewModel.connect(to: dev, maxSize: maxResolution, bitRate: bitRateMbps * 1_000_000, maxFps: maxFps, enableAudio: enableAudio)
+                        let codec = ScrcpyVideoCodec(rawValue: videoCodecRaw) ?? .h264
+                        viewModel.connect(to: dev, maxSize: maxResolution, bitRate: bitRateMbps * 1_000_000, maxFps: maxFps, videoCodec: codec, enableAudio: enableAudio)
                     }
                     .disabled(manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }

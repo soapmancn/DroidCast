@@ -6,15 +6,34 @@ public actor ADBStream {
     private weak var connection: ADBConnection?
 
     private var buffer = Data()
+    private var readOffset = 0
     private var isClosed = false
     private var readWaiters: [(id: UUID, cont: CheckedContinuation<Void, Error>)] = []
     private var okayWaiters: [(id: UUID, cont: CheckedContinuation<Void, Error>)] = []
     private var pendingOkayCount = 0
 
-    init(localId: UInt32, remoteId: UInt32, connection: ADBConnection) {
+    /// When non-nil, ADB `delayed_ack` is active for this stream and tracks peer's available send bytes.
+    private var availableSendBytes: Int?
+
+    init(localId: UInt32, remoteId: UInt32, delayedAckWindow: Int?, connection: ADBConnection) {
         self.localId = localId
         self.remoteId = remoteId
+        self.availableSendBytes = delayedAckWindow
         self.connection = connection
+    }
+
+    private var unreadCount: Int {
+        buffer.count - readOffset
+    }
+
+    private func compactBufferIfNeeded() {
+        if readOffset >= buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+            readOffset = 0
+        } else if readOffset >= 65_536 {
+            buffer.removeFirst(readOffset)
+            readOffset = 0
+        }
     }
 
     func didReceiveData(_ data: Data) {
@@ -23,7 +42,17 @@ public actor ADBStream {
         resumeReadWaiters()
     }
 
-    func didReceiveOkay() {
+    func didReceiveOkay(ackBytes: Int = 0) {
+        if let current = availableSendBytes {
+            availableSendBytes = current + ackBytes
+            if (availableSendBytes ?? 0) > 0 && !okayWaiters.isEmpty {
+                let waiters = okayWaiters
+                okayWaiters.removeAll()
+                for w in waiters { w.cont.resume() }
+            }
+            return
+        }
+
         if !okayWaiters.isEmpty {
             let waiter = okayWaiters.removeFirst()
             waiter.cont.resume()
@@ -74,7 +103,7 @@ public actor ADBStream {
         let waiterId = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                if !buffer.isEmpty || isClosed {
+                if unreadCount > 0 || isClosed {
                     cont.resume()
                 } else {
                     readWaiters.append((waiterId, cont))
@@ -88,29 +117,33 @@ public actor ADBStream {
     /// Reads an exact number of bytes, suspending until available or throwing if stream closes/cancels early.
     public func readExact(_ count: Int) async throws -> Data {
         if count == 0 { return Data() }
-        while buffer.count < count {
+        while unreadCount < count {
             try Task.checkCancellation()
             if isClosed {
                 throw ADBError.streamClosed
             }
             try await waitForReadable()
         }
-        let chunk = buffer.prefix(count)
-        buffer.removeFirst(count)
-        return Data(chunk)
+        let start = buffer.startIndex + readOffset
+        let chunk = Data(buffer[start ..< (start + count)])
+        readOffset += count
+        compactBufferIfNeeded()
+        return chunk
     }
 
     /// Reads the next available chunk (returns empty Data on clean EOF).
     public func readAvailable() async throws -> Data {
-        while buffer.isEmpty {
+        while unreadCount == 0 {
             try Task.checkCancellation()
             if isClosed {
                 return Data()
             }
             try await waitForReadable()
         }
-        let chunk = buffer
+        let start = buffer.startIndex + readOffset
+        let chunk = Data(buffer[start ..< buffer.endIndex])
         buffer.removeAll(keepingCapacity: true)
+        readOffset = 0
         return chunk
     }
 
@@ -125,7 +158,7 @@ public actor ADBStream {
         return result
     }
 
-    /// Writes data to the ADB stream, respecting maxPayload and ADB OKAY flow control.
+    /// Writes data to the ADB stream, using delayed_ack burst window when supported or stop-and-wait OKAY fallback.
     public func write(_ data: Data) async throws {
         guard !isClosed, let connection else {
             throw ADBError.streamClosed
@@ -136,25 +169,49 @@ public actor ADBStream {
             try Task.checkCancellation()
             if isClosed { throw ADBError.streamClosed }
             let end = min(offset + chunkSize, data.count)
-            let slice = data[offset..<end]
-            try await connection.sendWrite(localId: localId, remoteId: remoteId, payload: Data(slice))
-            if pendingOkayCount > 0 {
-                pendingOkayCount -= 1
-            } else {
-                let waiterId = UUID()
-                try await withTaskCancellationHandler {
-                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                        if pendingOkayCount > 0 {
-                            pendingOkayCount -= 1
-                            cont.resume()
-                        } else if isClosed {
-                            cont.resume(throwing: ADBError.streamClosed)
-                        } else {
-                            okayWaiters.append((waiterId, cont))
+            let slice = Data(data[offset..<end])
+
+            if availableSendBytes != nil {
+                while (availableSendBytes ?? 0) <= 0 {
+                    try Task.checkCancellation()
+                    if isClosed { throw ADBError.streamClosed }
+                    let waiterId = UUID()
+                    try await withTaskCancellationHandler {
+                        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                            if (availableSendBytes ?? 0) > 0 {
+                                cont.resume()
+                            } else if isClosed {
+                                cont.resume(throwing: ADBError.streamClosed)
+                            } else {
+                                okayWaiters.append((waiterId, cont))
+                            }
                         }
+                    } onCancel: {
+                        Task { await self.cancelOkayWaiter(id: waiterId) }
                     }
-                } onCancel: {
-                    Task { await self.cancelOkayWaiter(id: waiterId) }
+                }
+                availableSendBytes = (availableSendBytes ?? 0) - slice.count
+                try await connection.sendWrite(localId: localId, remoteId: remoteId, payload: slice)
+            } else {
+                try await connection.sendWrite(localId: localId, remoteId: remoteId, payload: slice)
+                if pendingOkayCount > 0 {
+                    pendingOkayCount -= 1
+                } else {
+                    let waiterId = UUID()
+                    try await withTaskCancellationHandler {
+                        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                            if pendingOkayCount > 0 {
+                                pendingOkayCount -= 1
+                                cont.resume()
+                            } else if isClosed {
+                                cont.resume(throwing: ADBError.streamClosed)
+                            } else {
+                                okayWaiters.append((waiterId, cont))
+                            }
+                        }
+                    } onCancel: {
+                        Task { await self.cancelOkayWaiter(id: waiterId) }
+                    }
                 }
             }
             offset = end

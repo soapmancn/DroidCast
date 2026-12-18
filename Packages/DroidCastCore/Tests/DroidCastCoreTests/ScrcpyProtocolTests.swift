@@ -81,5 +81,34 @@ final class ScrcpyProtocolTests: XCTestCase {
         let avcc = H264AnnexBParser.convertToAVCC(annexB)
         XCTAssertEqual(avcc.count, 4 + idr.count)
         XCTAssertEqual(avcc.readUInt32BE(at: 0), UInt32(idr.count))
+
+        let singlePass = H264AnnexBParser.parseH264Frame(annexB)
+        XCTAssertEqual(singlePass.sps, sps)
+        XCTAssertEqual(singlePass.pps, pps)
+        XCTAssertEqual(singlePass.avcc, avcc)
+    }
+
+    func testHEVCAnnexBParsing() {
+        let vps = Data([0x40, 0x01, 0x0C, 0x01]) // NAL type 32 (32 << 1 = 0x40)
+        let sps = Data([0x42, 0x01, 0x01, 0x01]) // NAL type 33 (33 << 1 = 0x42)
+        let pps = Data([0x44, 0x01, 0xC1, 0x73]) // NAL type 34 (34 << 1 = 0x44)
+        let idr = Data([0x26, 0x01, 0xAF, 0x09]) // NAL type 19 (19 << 1 = 0x26)
+
+        var annexB = Data()
+        annexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        annexB.append(vps)
+        annexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        annexB.append(sps)
+        annexB.append(contentsOf: [0x00, 0x00, 0x01])
+        annexB.append(pps)
+        annexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        annexB.append(idr)
+
+        let parsed = H264AnnexBParser.parseHEVCFrame(annexB)
+        XCTAssertEqual(parsed.vps, vps)
+        XCTAssertEqual(parsed.sps, sps)
+        XCTAssertEqual(parsed.pps, pps)
+        XCTAssertEqual(parsed.hvcc.count, 4 + idr.count)
+        XCTAssertEqual(parsed.hvcc.readUInt32BE(at: 0), UInt32(idr.count))
     }
 }

@@ -48,8 +48,11 @@ public actor ScrcpySession {
         maxSize: Int = 0,
         bitRate: Int = 12_000_000,
         maxFps: Int = 120,
+        videoCodec: ScrcpyVideoCodec = .h264,
         enableAudio: Bool = true,
-        onStatus: (@Sendable (String) -> Void)? = nil
+        onStatus: (@Sendable (String) -> Void)? = nil,
+        onVideoFrame: (@Sendable (ScrcpyVideoFrame) -> Void)? = nil,
+        onAudioFrame: (@Sendable (Data) -> Void)? = nil
     ) async throws -> AsyncStream<ScrcpySessionEvent> {
         // 1. Wake device, clean any zombie scrcpy-server, and check cached jar size (4s timeout)
         let preCheckCmd = "pkill -f com.genymobile.scrcpy.Server 2>/dev/null; input keyevent KEYCODE_WAKEUP 2>/dev/null; stat -c %s \(Self.serverRemotePath) 2>/dev/null || echo 0"
@@ -69,7 +72,7 @@ public actor ScrcpySession {
             "app_process", "/", "com.genymobile.scrcpy.Server", Self.serverVersion,
             "tunnel_forward=true",
             "control=true",
-            "video_codec=h264",
+            "video_codec=\(videoCodec.rawValue)",
             "video_codec_options=i-frame-interval=3",
             "max_size=\(maxSize)",
             "video_bit_rate=\(bitRate)",
@@ -161,7 +164,11 @@ public actor ScrcpySession {
                             ptsMicroseconds: header.pts,
                             annexBData: payload
                         )
-                        continuation.yield(.videoFrame(frame))
+                        if let onVideoFrame {
+                            onVideoFrame(frame)
+                        } else {
+                            continuation.yield(.videoFrame(frame))
+                        }
                     }
                 } catch {
                     let stopped = await self.isStopped
@@ -184,7 +191,11 @@ public actor ScrcpySession {
                             let header = try ScrcpyVideoPacketHeader(headerData: headerBytes)
                             let payload = try await aStream.readExact(Int(header.payloadSize))
                             if !header.isConfig && !payload.isEmpty {
-                                continuation.yield(.audioFrame(payload))
+                                if let onAudioFrame {
+                                    onAudioFrame(payload)
+                                } else {
+                                    continuation.yield(.audioFrame(payload))
+                                }
                             }
                         }
                     } catch {

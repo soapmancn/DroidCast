@@ -3,7 +3,7 @@ import AVFoundation
 import CoreMedia
 import DroidCastCore
 
-final class H264PlayerUIView: UIView {
+final class H264PlayerUIView: UIView, @unchecked Sendable {
     override class var layerClass: AnyClass {
         AVSampleBufferDisplayLayer.self
     }
@@ -13,25 +13,46 @@ final class H264PlayerUIView: UIView {
     }
 
     var videoSize: CGSize = CGSize(width: 1080, height: 2400)
+    var videoCodec: ScrcpyVideoCodec = .h264
     var onTouch: ((AndroidMotionAction, Int32, Int32) -> Void)?
     var onVideoSizeChanged: ((CGSize) -> Void)?
+    var onFPSUpdated: ((Int) -> Void)?
 
     private let decodeQueue = DispatchQueue(label: "com.droidcast.h264.decode", qos: .userInteractive)
+    private let hostClock = CMClockGetHostTimeClock()
     private var formatDescription: CMVideoFormatDescription?
+    private var lastVPS: Data?
     private var lastSPS: Data?
     private var lastPPS: Data?
     private var needsKeyframe = false
     private var displayLink: CADisplayLink?
+
+    private var frameCountWindow = 0
+    private var lastFPSReportTime = CFAbsoluteTimeGetCurrent()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
         isMultipleTouchEnabled = false
         displayLayer.videoGravity = .resizeAspect
+        configureTimebase()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    private func configureTimebase() {
+        var timebase: CMTimebase?
+        if CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: hostClock,
+            timebaseOut: &timebase
+        ) == noErr, let timebase {
+            CMTimebaseSetTime(timebase, time: CMClockGetTime(hostClock))
+            CMTimebaseSetRate(timebase, rate: 1.0)
+            displayLayer.controlTimebase = timebase
+        }
     }
 
     override func didMoveToWindow() {
@@ -58,6 +79,12 @@ final class H264PlayerUIView: UIView {
 
     @objc private func onDisplayLinkTick() {}
 
+    func setCodec(_ codec: ScrcpyVideoCodec) {
+        decodeQueue.async { [weak self] in
+            self?.videoCodec = codec
+        }
+    }
+
     func enqueue(_ frame: ScrcpyVideoFrame) {
         decodeQueue.async { [weak self] in
             self?.processFrame(frame)
@@ -68,9 +95,8 @@ final class H264PlayerUIView: UIView {
         decodeQueue.async { [weak self] in
             guard let self else { return }
             self.displayLayer.flush()
-            if let sps = self.lastSPS, let pps = self.lastPPS {
-                self.updateFormatDescription(sps: sps, pps: pps)
-            }
+            self.configureTimebase()
+            self.rebuildFormatDescriptionFromCache()
             self.needsKeyframe = true
         }
     }
@@ -80,44 +106,50 @@ final class H264PlayerUIView: UIView {
             guard let self else { return }
             self.displayLayer.flushAndRemoveImage()
             self.formatDescription = nil
+            self.lastVPS = nil
             self.lastSPS = nil
             self.lastPPS = nil
             self.needsKeyframe = false
+            self.frameCountWindow = 0
         }
     }
 
     private func processFrame(_ frame: ScrcpyVideoFrame) {
-        if frame.isConfig {
-            let (sps, pps) = H264AnnexBParser.extractSPSPPS(from: frame.annexBData)
-            if let sps, let pps {
+        let sampleData: Data
+        switch videoCodec {
+        case .h264:
+            let parsed = H264AnnexBParser.parseH264Frame(frame.annexBData)
+            if let sps = parsed.sps, let pps = parsed.pps {
                 lastSPS = sps
                 lastPPS = pps
-                updateFormatDescription(sps: sps, pps: pps)
+                updateH264FormatDescription(sps: sps, pps: pps)
             }
-            return
+            if frame.isConfig { return }
+            sampleData = parsed.avcc
+
+        case .h265:
+            let parsed = H264AnnexBParser.parseHEVCFrame(frame.annexBData)
+            if let vps = parsed.vps, let sps = parsed.sps, let pps = parsed.pps {
+                lastVPS = vps
+                lastSPS = sps
+                lastPPS = pps
+                updateHEVCFormatDescription(vps: vps, sps: sps, pps: pps)
+            }
+            if frame.isConfig { return }
+            sampleData = parsed.hvcc
         }
 
         if frame.isKeyFrame {
-            let (sps, pps) = H264AnnexBParser.extractSPSPPS(from: frame.annexBData)
-            if let sps, let pps {
-                lastSPS = sps
-                lastPPS = pps
-                updateFormatDescription(sps: sps, pps: pps)
-            }
             needsKeyframe = false
         } else if needsKeyframe {
-            // Wait for next IDR frame after foreground recovery or decoder flush
             return
         }
 
-        guard let formatDescription else { return }
-
-        let avcc = H264AnnexBParser.convertToAVCC(frame.annexBData)
-        guard !avcc.isEmpty else { return }
+        guard let formatDescription, !sampleData.isEmpty else { return }
 
         var blockBuffer: CMBlockBuffer?
-        let length = avcc.count
-        let status = avcc.withUnsafeBytes { rawPtr -> OSStatus in
+        let length = sampleData.count
+        let status = sampleData.withUnsafeBytes { rawPtr -> OSStatus in
             guard let base = rawPtr.baseAddress else { return -1 }
             var buf: CMBlockBuffer?
             let createErr = CMBlockBufferCreateWithMemoryBlock(
@@ -150,7 +182,7 @@ final class H264PlayerUIView: UIView {
         var sampleSize = length
         var timingInfo = CMSampleTimingInfo(
             duration: .invalid,
-            presentationTimeStamp: .zero,
+            presentationTimeStamp: CMClockGetTime(hostClock),
             decodeTimeStamp: .invalid
         )
 
@@ -179,18 +211,43 @@ final class H264PlayerUIView: UIView {
 
         if displayLayer.status == .failed {
             displayLayer.flush()
-            if let sps = lastSPS, let pps = lastPPS {
-                updateFormatDescription(sps: sps, pps: pps)
-            }
+            configureTimebase()
+            rebuildFormatDescriptionFromCache()
             if !frame.isKeyFrame {
                 needsKeyframe = true
                 return
             }
         }
+
         displayLayer.enqueue(sampleBuffer)
+
+        frameCountWindow += 1
+        let now = CFAbsoluteTimeGetCurrent()
+        let elapsed = now - lastFPSReportTime
+        if elapsed >= 1.0 {
+            let fps = Int((Double(frameCountWindow) / elapsed).rounded())
+            frameCountWindow = 0
+            lastFPSReportTime = now
+            DispatchQueue.main.async { [weak self] in
+                self?.onFPSUpdated?(fps)
+            }
+        }
     }
 
-    private func updateFormatDescription(sps: Data, pps: Data) {
+    private func rebuildFormatDescriptionFromCache() {
+        switch videoCodec {
+        case .h264:
+            if let sps = lastSPS, let pps = lastPPS {
+                updateH264FormatDescription(sps: sps, pps: pps)
+            }
+        case .h265:
+            if let vps = lastVPS, let sps = lastSPS, let pps = lastPPS {
+                updateHEVCFormatDescription(vps: vps, sps: sps, pps: pps)
+            }
+        }
+    }
+
+    private func updateH264FormatDescription(sps: Data, pps: Data) {
         var newDesc: CMVideoFormatDescription?
         let status = sps.withUnsafeBytes { spsRaw in
             pps.withUnsafeBytes { ppsRaw -> OSStatus in
@@ -210,13 +267,45 @@ final class H264PlayerUIView: UIView {
                 )
             }
         }
-        if status == noErr, let newDesc {
-            self.formatDescription = newDesc
-            let dims = CMVideoFormatDescriptionGetDimensions(newDesc)
-            if dims.width > 0 && dims.height > 0 {
-                let newSize = CGSize(width: Int(dims.width), height: Int(dims.height))
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
+        applyNewFormatDescription(status: status, newDesc: newDesc)
+    }
+
+    private func updateHEVCFormatDescription(vps: Data, sps: Data, pps: Data) {
+        var newDesc: CMVideoFormatDescription?
+        let status = vps.withUnsafeBytes { vpsRaw in
+            sps.withUnsafeBytes { spsRaw in
+                pps.withUnsafeBytes { ppsRaw -> OSStatus in
+                    guard let vpsPtr = vpsRaw.bindMemory(to: UInt8.self).baseAddress,
+                          let spsPtr = spsRaw.bindMemory(to: UInt8.self).baseAddress,
+                          let ppsPtr = ppsRaw.bindMemory(to: UInt8.self).baseAddress else {
+                        return -1
+                    }
+                    let pointers: [UnsafePointer<UInt8>] = [vpsPtr, spsPtr, ppsPtr]
+                    let sizes: [Int] = [vps.count, sps.count, pps.count]
+                    return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: 3,
+                        parameterSetPointers: pointers,
+                        parameterSetSizes: sizes,
+                        nalUnitHeaderLength: 4,
+                        extensions: nil,
+                        formatDescriptionOut: &newDesc
+                    )
+                }
+            }
+        }
+        applyNewFormatDescription(status: status, newDesc: newDesc)
+    }
+
+    private func applyNewFormatDescription(status: OSStatus, newDesc: CMVideoFormatDescription?) {
+        guard status == noErr, let newDesc else { return }
+        self.formatDescription = newDesc
+        let dims = CMVideoFormatDescriptionGetDimensions(newDesc)
+        if dims.width > 0 && dims.height > 0 {
+            let newSize = CGSize(width: Int(dims.width), height: Int(dims.height))
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.videoSize != newSize {
                     self.videoSize = newSize
                     self.onVideoSizeChanged?(newSize)
                 }

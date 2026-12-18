@@ -40,4 +40,15 @@ final class ADBPacketTests: XCTestCase {
         XCTAssertEqual(parsed.command, .stls)
         XCTAssertEqual(parsed.dataLength, 0)
     }
+
+    func testDelayedAckOkayPayload() throws {
+        var ackPayload = Data()
+        ackPayload.appendLittleEndian(UInt32(65_536))
+        let packet = ADBPacket(command: .okay, arg0: 1, arg1: 2, payload: ackPayload)
+        let bytes = packet.serialize()
+        let header = try ADBPacket.parseHeader(bytes.prefix(24))
+        XCTAssertEqual(header.command, .okay)
+        XCTAssertEqual(header.dataLength, 4)
+        XCTAssertEqual(bytes.subdata(in: 24..<28).readUInt32LE(at: 0), 65_536)
+    }
 }

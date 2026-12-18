@@ -43,6 +43,10 @@ enum POSIXSocketHelper {
             var one: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+            var rcvBuf: Int32 = 1024 * 1024
+            var sndBuf: Int32 = 512 * 1024
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
 
             // Non-blocking connect with poll timeout
             let flags = fcntl(fd, F_GETFL, 0)
@@ -254,8 +258,11 @@ final class ADBSocketTransport: @unchecked Sendable {
                 break
             }
 
-            // Flush outgoing data
-            if hasWrites {
+            // Flush outgoing data (re-check writeBuffer immediately after wakePipe drain so queued OKAY/touch flushes in the same loop)
+            lock.lock()
+            let shouldFlush = writeOffset < writeBuffer.count
+            lock.unlock()
+            if shouldFlush {
                 if !flushWrites(&closeError) {
                     break
                 }

@@ -5,22 +5,26 @@ public actor ADBConnection {
     public let port: UInt16
     public private(set) var deviceProperties: String = ""
     public private(set) var isConnected = false
+    public private(set) var supportsDelayedAck = false
 
     private let keyPair: ADBKeyPair
     private var transport: ADBSocketTransport?
 
     private var nextLocalId: UInt32 = 1
     private var streams: [UInt32: ADBStream] = [:]
-    private var pendingOpens: [UInt32: CheckedContinuation<UInt32, Error>] = [:]
+    private var pendingOpens: [UInt32: CheckedContinuation<(remoteId: UInt32, delayedAckWindow: Int?), Error>] = [:]
     private var cnxnContinuation: CheckedContinuation<String, Error>?
     private var pendingHandshakeResult: Result<String, Error>?
     private var statusHandler: (@Sendable (String) -> Void)?
 
     private var receiveBuffer = Data()
+    private var receiveOffset = 0
     private var sentRSAPublicKey = false
     private var upgradedToTLS = false
     private var readLoopTask: Task<Void, Never>?
     private var incomingContinuation: AsyncStream<Data>.Continuation?
+
+    private static let initialDelayedAckBytes: UInt32 = 4 * 1024 * 1024
 
     public init(host: String, port: UInt16 = 5555, keyPair: ADBKeyPair) {
         self.host = host
@@ -34,7 +38,9 @@ public actor ADBConnection {
         self.pendingHandshakeResult = nil
         self.sentRSAPublicKey = false
         self.upgradedToTLS = false
+        self.supportsDelayedAck = false
         self.receiveBuffer.removeAll(keepingCapacity: false)
+        self.receiveOffset = 0
 
         let sock = ADBSocketTransport()
         self.transport = sock
@@ -61,9 +67,9 @@ public actor ADBConnection {
             }
         )
 
-        // Send CNXN banner
+        // Advertise delayed_ack so Android adbd enables burst streaming without per-packet RTT stalls
         statusHandler?("TCP 已连接，正在发送 ADB 握手…")
-        let banner = "host::\0"
+        let banner = "host::features=delayed_ack\0"
         let cnxn = ADBPacket(
             command: .cnxn,
             arg0: ADBConstants.protocolVersion,
@@ -88,6 +94,7 @@ public actor ADBConnection {
 
         statusHandler?("ADB 授权成功")
         self.deviceProperties = props
+        self.supportsDelayedAck = props.contains("delayed_ack")
         self.isConnected = true
     }
 
@@ -149,12 +156,14 @@ public actor ADBConnection {
         var payload = destination.data(using: .utf8) ?? Data()
         payload.append(0)
 
-        let remoteId: UInt32 = try await withThrowingTaskGroup(of: UInt32.self) { group in
+        let openArg1: UInt32 = supportsDelayedAck ? Self.initialDelayedAckBytes : 0
+
+        let openResult: (remoteId: UInt32, delayedAckWindow: Int?) = try await withThrowingTaskGroup(of: (remoteId: UInt32, delayedAckWindow: Int?).self) { group in
             group.addTask {
                 try await withTaskCancellationHandler {
                     try await withCheckedThrowingContinuation { cont in
                         Task {
-                            await self.registerAndSendOpen(localId: localId, payload: payload, cont: cont)
+                            await self.registerAndSendOpen(localId: localId, arg1: openArg1, payload: payload, cont: cont)
                         }
                     }
                 } onCancel: {
@@ -166,24 +175,34 @@ public actor ADBConnection {
                 await self.cancelPendingOpen(localId: localId, error: ADBError.timeout("打开 ADB 流超时: \(destination)"))
                 throw ADBError.timeout("打开 ADB 流超时: \(destination)")
             }
-            let rid = try await group.next()!
+            let result = try await group.next()!
             group.cancelAll()
-            return rid
+            return result
         }
 
-        let stream = ADBStream(localId: localId, remoteId: remoteId, connection: self)
+        let stream = ADBStream(
+            localId: localId,
+            remoteId: openResult.remoteId,
+            delayedAckWindow: openResult.delayedAckWindow,
+            connection: self
+        )
         streams[localId] = stream
         return stream
     }
 
-    private func registerAndSendOpen(localId: UInt32, payload: Data, cont: CheckedContinuation<UInt32, Error>) async {
+    private func registerAndSendOpen(
+        localId: UInt32,
+        arg1: UInt32,
+        payload: Data,
+        cont: CheckedContinuation<(remoteId: UInt32, delayedAckWindow: Int?), Error>
+    ) async {
         guard isConnected else {
             cont.resume(throwing: ADBError.connectionClosed)
             return
         }
         pendingOpens[localId] = cont
         do {
-            let pkt = ADBPacket(command: .open, arg0: localId, arg1: 0, payload: payload)
+            let pkt = ADBPacket(command: .open, arg0: localId, arg1: arg1, payload: payload)
             try await sendPacket(pkt)
         } catch {
             if let c = pendingOpens.removeValue(forKey: localId) {
@@ -218,9 +237,13 @@ public actor ADBConnection {
         try? await sendPacket(pkt)
     }
 
-    private func sendOkay(localId: UInt32, remoteId: UInt32) async {
-        let pkt = ADBPacket(command: .okay, arg0: localId, arg1: remoteId)
-        try? await sendPacket(pkt)
+    private func sendOkay(localId: UInt32, remoteId: UInt32, ackBytes: UInt32? = nil) {
+        var payload = Data()
+        if let ackBytes {
+            payload.appendLittleEndian(ackBytes)
+        }
+        let pkt = ADBPacket(command: .okay, arg0: localId, arg1: remoteId, payload: payload)
+        transport?.send(pkt.serialize())
     }
 
     // MARK: - Packet I/O
@@ -234,16 +257,18 @@ public actor ADBConnection {
 
     private func processIncomingBytes(_ chunk: Data) async {
         receiveBuffer.append(chunk)
-        while receiveBuffer.count >= ADBConstants.headerSize {
-            let headerData = Data(receiveBuffer.prefix(ADBConstants.headerSize))
+        while receiveBuffer.count - receiveOffset >= ADBConstants.headerSize {
+            let headerStart = receiveBuffer.startIndex + receiveOffset
+            let headerData = Data(receiveBuffer[headerStart ..< (headerStart + ADBConstants.headerSize)])
             do {
                 let header = try ADBPacket.parseHeader(headerData)
                 let totalLen = ADBConstants.headerSize + Int(header.dataLength)
-                guard receiveBuffer.count >= totalLen else {
-                    return // Wait for full payload
+                guard receiveBuffer.count - receiveOffset >= totalLen else {
+                    break
                 }
-                let payload = Data(receiveBuffer.dropFirst(ADBConstants.headerSize).prefix(Int(header.dataLength)))
-                receiveBuffer.removeFirst(totalLen)
+                let payloadStart = headerStart + ADBConstants.headerSize
+                let payload = Data(receiveBuffer[payloadStart ..< (payloadStart + Int(header.dataLength))])
+                receiveOffset += totalLen
 
                 let packet = ADBPacket(command: header.command, arg0: header.arg0, arg1: header.arg1, payload: payload)
                 await handlePacket(packet)
@@ -251,6 +276,14 @@ public actor ADBConnection {
                 handleDisconnect(error: error)
                 return
             }
+        }
+
+        if receiveOffset >= receiveBuffer.count {
+            receiveBuffer.removeAll(keepingCapacity: true)
+            receiveOffset = 0
+        } else if receiveOffset >= 65_536 {
+            receiveBuffer.removeFirst(receiveOffset)
+            receiveOffset = 0
         }
     }
 
@@ -264,7 +297,6 @@ public actor ADBConnection {
             do {
                 statusHandler?("正在进行 TLS 1.3 加密握手…")
                 upgradedToTLS = true
-                // Echo STLS back in plaintext, then immediately upgrade socket to TLS 1.3
                 try await sendPacket(ADBPacket(command: .stls, arg0: 0x0100_0000, arg1: 0))
                 guard let transport else { throw ADBError.connectionClosed }
                 let ctx = try ADBTLSContext(keyPair: keyPair)
@@ -298,18 +330,27 @@ public actor ADBConnection {
         case .okay:
             let remoteId = packet.arg0
             let localId = packet.arg1
+            let ackBytes: Int = packet.payload.count >= 4 ? Int(packet.payload.readUInt32LE(at: 0)) : 0
             if let openCont = pendingOpens.removeValue(forKey: localId) {
-                openCont.resume(returning: remoteId)
+                let window: Int? = supportsDelayedAck
+                    ? (packet.payload.count >= 4 ? ackBytes : Int(Self.initialDelayedAckBytes))
+                    : nil
+                openCont.resume(returning: (remoteId, window))
             } else if let stream = streams[localId] {
-                await stream.didReceiveOkay()
+                await stream.didReceiveOkay(ackBytes: ackBytes)
             }
 
         case .wrte:
             let remoteId = packet.arg0
             let localId = packet.arg1
             if let stream = streams[localId] {
+                // Send OKAY immediately before awaiting actor hop so adbd never stalls
+                if supportsDelayedAck {
+                    sendOkay(localId: localId, remoteId: remoteId, ackBytes: UInt32(packet.payload.count))
+                } else {
+                    sendOkay(localId: localId, remoteId: remoteId, ackBytes: nil)
+                }
                 await stream.didReceiveData(packet.payload)
-                await sendOkay(localId: localId, remoteId: remoteId)
             }
 
         case .clse:

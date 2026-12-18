@@ -170,7 +170,7 @@ struct RemoteScreenView: View {
                     .foregroundStyle(.white.opacity(0.85))
             }
 
-            Text(viewModel.deviceName)
+            Text(viewModel.currentFPS > 0 ? "\(viewModel.deviceName) · \(viewModel.currentFPS) FPS" : viewModel.deviceName)
                 .font(.caption.bold())
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10)
