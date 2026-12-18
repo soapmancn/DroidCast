@@ -58,6 +58,7 @@ public actor ScrcpySession {
             "audio=false",
             "control=true",
             "video_codec=h264",
+            "video_codec_options=i-frame-interval=1",
             "max_size=\(maxSize)",
             "video_bit_rate=\(bitRate)",
             "max_fps=\(maxFps)",

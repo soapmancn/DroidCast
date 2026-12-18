@@ -11,8 +11,9 @@ struct DeviceListView: View {
     @State private var manualHost = ""
     @State private var manualPort = "5555"
     @State private var manualName = ""
-    @State private var maxResolution = 1280
-    @State private var bitRateMbps = 4
+    @AppStorage("maxResolution") private var maxResolution = 0
+    @AppStorage("bitRateMbps") private var bitRateMbps = 12
+    @AppStorage("maxFps") private var maxFps = 60
 
     var body: some View {
         NavigationStack {
@@ -39,16 +40,22 @@ struct DeviceListView: View {
                     Text("已保存设备")
                 }
 
-                Section("画质设置") {
-                    Picker("最大分辨率", selection: $maxResolution) {
-                        Text("720p (低延迟)").tag(720)
-                        Text("1280p (推荐)").tag(1280)
+                Section("画质与帧率设置") {
+                    Picker("分辨率", selection: $maxResolution) {
+                        Text("原画 (不缩放)").tag(0)
                         Text("1920p (高清)").tag(1920)
+                        Text("1280p (省流)").tag(1280)
                     }
                     Picker("码率", selection: $bitRateMbps) {
-                        Text("2 Mbps").tag(2)
-                        Text("4 Mbps (推荐)").tag(4)
+                        Text("4 Mbps").tag(4)
                         Text("8 Mbps").tag(8)
+                        Text("12 Mbps (推荐)").tag(12)
+                        Text("20 Mbps (极清)").tag(20)
+                    }
+                    Picker("最大帧率", selection: $maxFps) {
+                        Text("60 FPS").tag(60)
+                        Text("90 FPS").tag(90)
+                        Text("120 FPS").tag(120)
                     }
                 }
 
@@ -123,7 +130,7 @@ struct DeviceListView: View {
         Button {
             discovery.saveDevice(device)
             selectedDevice = device
-            viewModel.connect(to: device, maxSize: maxResolution, bitRate: bitRateMbps * 1_000_000)
+            viewModel.connect(to: device, maxSize: maxResolution, bitRate: bitRateMbps * 1_000_000, maxFps: maxFps)
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "smartphone")
@@ -189,7 +196,7 @@ struct DeviceListView: View {
                         discovery.saveDevice(dev)
                         showManualSheet = false
                         selectedDevice = dev
-                        viewModel.connect(to: dev, maxSize: maxResolution, bitRate: bitRateMbps * 1_000_000)
+                        viewModel.connect(to: dev, maxSize: maxResolution, bitRate: bitRateMbps * 1_000_000, maxFps: maxFps)
                     }
                     .disabled(manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }

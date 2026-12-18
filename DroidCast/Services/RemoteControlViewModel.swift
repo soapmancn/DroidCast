@@ -26,8 +26,26 @@ final class RemoteControlViewModel: ObservableObject {
     private var eventTask: Task<Void, Never>?
     private var clipboardSequence: UInt64 = 1
 
-    func connect(to device: DiscoveredDevice, maxSize: Int = 1280, bitRate: Int = 4_000_000) {
+    private var lastDevice: DiscoveredDevice?
+    private var lastMaxSize: Int = 0
+    private var lastBitRate: Int = 12_000_000
+    private var lastMaxFps: Int = 60
+    private var lastFrameAt: Date?
+
+    init() {
+        playerView.onVideoSizeChanged = { [weak self] newSize in
+            self?.videoSize = newSize
+        }
+    }
+
+    func connect(to device: DiscoveredDevice, maxSize: Int = 0, bitRate: Int = 12_000_000, maxFps: Int = 60) {
         disconnect()
+        lastDevice = device
+        lastMaxSize = maxSize
+        lastBitRate = bitRate
+        lastMaxFps = maxFps
+        lastFrameAt = nil
+
         isTLSPortError = false
         deviceName = device.name
         state = .connecting("正在连接 \(device.addressDisplay)…")
@@ -57,7 +75,7 @@ final class RemoteControlViewModel: ObservableObject {
                     serverBinary: serverData,
                     maxSize: maxSize,
                     bitRate: bitRate,
-                    maxFps: 60
+                    maxFps: maxFps
                 ) { [weak self] status in
                     Task { @MainActor in
                         self?.state = .connecting(status)
@@ -70,15 +88,15 @@ final class RemoteControlViewModel: ObservableObject {
                     case .connected(let config):
                         self.deviceName = config.deviceName
                         if config.initialWidth > 0 && config.initialHeight > 0 {
-                            self.videoSize = CGSize(width: config.initialWidth, height: config.initialHeight)
+                            let newSize = CGSize(width: config.initialWidth, height: config.initialHeight)
+                            self.videoSize = newSize
+                            self.playerView.videoSize = newSize
                         }
                         self.state = .connected
 
                     case .videoFrame(let frame):
+                        self.lastFrameAt = Date()
                         self.playerView.enqueue(frame)
-                        if self.playerView.videoSize != self.videoSize {
-                            self.videoSize = self.playerView.videoSize
-                        }
 
                     case .clipboardUpdated(let text):
                         self.androidClipboard = text
@@ -102,6 +120,34 @@ final class RemoteControlViewModel: ObservableObject {
                     self.state = .error(error.localizedDescription)
                 }
             }
+        }
+    }
+
+    func handleForegroundReturn() {
+        guard let device = lastDevice else { return }
+        playerView.recoverAfterForeground()
+
+        switch state {
+        case .error, .idle:
+            connect(to: device, maxSize: lastMaxSize, bitRate: lastBitRate, maxFps: lastMaxFps)
+        case .connected:
+            let checkTime = Date()
+            if !isScreenOff {
+                sendControl(.setScreenPowerMode(.normal))
+            }
+            // If iOS suspended the socket while backgrounded and no new frames arrive within 2.5s, reconnect automatically
+            Task {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !Task.isCancelled else { return }
+                if let last = self.lastFrameAt, last >= checkTime {
+                    return
+                }
+                if case .connected = self.state {
+                    self.connect(to: device, maxSize: self.lastMaxSize, bitRate: self.lastBitRate, maxFps: self.lastMaxFps)
+                }
+            }
+        case .connecting:
+            break
         }
     }
 
@@ -166,7 +212,6 @@ final class RemoteControlViewModel: ObservableObject {
         if text.allSatisfy({ $0.isASCII }) {
             sendControl(.injectText(text))
         } else {
-            // Non-ASCII (e.g. Chinese) uses scrcpy's set_clipboard + paste=true
             clipboardSequence &+= 1
             sendControl(.setClipboard(sequence: clipboardSequence, paste: true, text: text))
         }

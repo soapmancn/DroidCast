@@ -14,8 +14,13 @@ final class H264PlayerUIView: UIView {
 
     var videoSize: CGSize = CGSize(width: 1080, height: 2400)
     var onTouch: ((AndroidMotionAction, Int32, Int32) -> Void)?
+    var onVideoSizeChanged: ((CGSize) -> Void)?
 
+    private let decodeQueue = DispatchQueue(label: "com.droidcast.h264.decode", qos: .userInteractive)
     private var formatDescription: CMVideoFormatDescription?
+    private var lastSPS: Data?
+    private var lastPPS: Data?
+    private var needsKeyframe = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -29,23 +34,58 @@ final class H264PlayerUIView: UIView {
     }
 
     func enqueue(_ frame: ScrcpyVideoFrame) {
+        decodeQueue.async { [weak self] in
+            self?.processFrame(frame)
+        }
+    }
+
+    func recoverAfterForeground() {
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            self.displayLayer.flush()
+            if let sps = self.lastSPS, let pps = self.lastPPS {
+                self.updateFormatDescription(sps: sps, pps: pps)
+            }
+            self.needsKeyframe = true
+        }
+    }
+
+    func flush() {
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            self.displayLayer.flushAndRemoveImage()
+            self.formatDescription = nil
+            self.lastSPS = nil
+            self.lastPPS = nil
+            self.needsKeyframe = false
+        }
+    }
+
+    private func processFrame(_ frame: ScrcpyVideoFrame) {
         if frame.isConfig {
             let (sps, pps) = H264AnnexBParser.extractSPSPPS(from: frame.annexBData)
             if let sps, let pps {
+                lastSPS = sps
+                lastPPS = pps
                 updateFormatDescription(sps: sps, pps: pps)
             }
             return
         }
 
-        guard let formatDescription else { return }
-
-        // If SPS/PPS is bundled with an IDR frame, refresh format description first
         if frame.isKeyFrame {
             let (sps, pps) = H264AnnexBParser.extractSPSPPS(from: frame.annexBData)
             if let sps, let pps {
+                lastSPS = sps
+                lastPPS = pps
                 updateFormatDescription(sps: sps, pps: pps)
             }
+            needsKeyframe = false
+        } else if needsKeyframe {
+            // Wait for next IDR frame after foreground recovery or decoder flush
+            return
         }
+
+        guard let formatDescription else { return }
 
         let avcc = H264AnnexBParser.convertToAVCC(frame.annexBData)
         guard !avcc.isEmpty else { return }
@@ -85,7 +125,7 @@ final class H264PlayerUIView: UIView {
         var sampleSize = length
         var timingInfo = CMSampleTimingInfo(
             duration: .invalid,
-            presentationTimeStamp: CMTime(value: CMTimeValue(frame.ptsMicroseconds), timescale: 1_000_000),
+            presentationTimeStamp: .zero,
             decodeTimeStamp: .invalid
         )
 
@@ -114,13 +154,15 @@ final class H264PlayerUIView: UIView {
 
         if displayLayer.status == .failed {
             displayLayer.flush()
+            if let sps = lastSPS, let pps = lastPPS {
+                updateFormatDescription(sps: sps, pps: pps)
+            }
+            if !frame.isKeyFrame {
+                needsKeyframe = true
+                return
+            }
         }
         displayLayer.enqueue(sampleBuffer)
-    }
-
-    func flush() {
-        displayLayer.flushAndRemoveImage()
-        formatDescription = nil
     }
 
     private func updateFormatDescription(sps: Data, pps: Data) {
@@ -147,7 +189,12 @@ final class H264PlayerUIView: UIView {
             self.formatDescription = newDesc
             let dims = CMVideoFormatDescriptionGetDimensions(newDesc)
             if dims.width > 0 && dims.height > 0 {
-                self.videoSize = CGSize(width: Int(dims.width), height: Int(dims.height))
+                let newSize = CGSize(width: Int(dims.width), height: Int(dims.height))
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.videoSize = newSize
+                    self.onVideoSizeChanged?(newSize)
+                }
             }
         }
     }

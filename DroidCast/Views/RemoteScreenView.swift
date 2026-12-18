@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import DroidCastCore
 
 struct RemoteScreenView: View {
@@ -6,9 +7,12 @@ struct RemoteScreenView: View {
     @ObservedObject var viewModel: RemoteControlViewModel
     let onDismiss: () -> Void
 
-    @State private var showToolbar = true
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showControls = true
     @State private var showKeyboardSheet = false
     @State private var showFileManager = false
+    @State private var orbOffset: CGSize = .zero
+    @State private var orbDragBase: CGSize = .zero
 
     var body: some View {
         ZStack {
@@ -24,17 +28,33 @@ struct RemoteScreenView: View {
 
             overlayStatusView
 
-            VStack {
-                topBar
-                Spacer()
-                if showToolbar {
+            if showControls {
+                VStack {
+                    topBar
+                    Spacer()
                     bottomControlBar
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .transition(.opacity)
+            } else {
+                floatingOrbOverlay
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
         }
         .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .defersSystemGestures(on: .all)
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active {
+                viewModel.handleForegroundReturn()
+            }
+        }
         .sheet(isPresented: $showKeyboardSheet) {
             KeyboardClipboardSheet(viewModel: viewModel)
         }
@@ -42,6 +62,43 @@ struct RemoteScreenView: View {
             if let syncClient = viewModel.makeSyncClient() {
                 FileManagerView(syncClient: syncClient)
             }
+        }
+    }
+
+    private var floatingOrbOverlay: some View {
+        VStack {
+            HStack {
+                Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showControls = true
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(.black.opacity(0.45), in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.8))
+                }
+                .opacity(0.45)
+                .offset(orbOffset)
+                .gesture(
+                    DragGesture()
+                        .onChanged { value in
+                            orbOffset = CGSize(
+                                width: orbDragBase.width + value.translation.width,
+                                height: orbDragBase.height + value.translation.height
+                            )
+                        }
+                        .onEnded { _ in
+                            orbDragBase = orbOffset
+                        }
+                )
+            }
+            .padding(.top, 12)
+            .padding(.trailing, 12)
+            Spacer()
         }
     }
 
@@ -121,12 +178,15 @@ struct RemoteScreenView: View {
 
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
-                    showToolbar.toggle()
+                    showControls = false
                 }
             } label: {
-                Image(systemName: showToolbar ? "chevron.down.circle.fill" : "chevron.up.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(.white.opacity(0.85))
+                Label("隐藏", systemImage: "eye.slash")
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.55), in: Capsule())
             }
         }
     }
