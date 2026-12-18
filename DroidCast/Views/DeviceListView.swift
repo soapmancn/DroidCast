@@ -13,7 +13,8 @@ struct DeviceListView: View {
     @State private var manualName = ""
     @AppStorage("maxResolution") private var maxResolution = 0
     @AppStorage("bitRateMbps") private var bitRateMbps = 12
-    @AppStorage("maxFps") private var maxFps = 60
+    @AppStorage("maxFps") private var maxFps = 120
+    @AppStorage("enableAudio") private var enableAudio = true
 
     var body: some View {
         NavigationStack {
@@ -55,8 +56,9 @@ struct DeviceListView: View {
                     Picker("最大帧率", selection: $maxFps) {
                         Text("60 FPS").tag(60)
                         Text("90 FPS").tag(90)
-                        Text("120 FPS").tag(120)
+                        Text("120 FPS (流畅)").tag(120)
                     }
+                    Toggle("声音传输 (Android → iPhone)", isOn: $enableAudio)
                 }
 
                 Section("Android 开启无线调试指南") {
@@ -130,7 +132,7 @@ struct DeviceListView: View {
         Button {
             discovery.saveDevice(device)
             selectedDevice = device
-            viewModel.connect(to: device, maxSize: maxResolution, bitRate: bitRateMbps * 1_000_000, maxFps: maxFps)
+            viewModel.connect(to: device, maxSize: maxResolution, bitRate: bitRateMbps * 1_000_000, maxFps: maxFps, enableAudio: enableAudio)
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "smartphone")
@@ -196,7 +198,7 @@ struct DeviceListView: View {
                         discovery.saveDevice(dev)
                         showManualSheet = false
                         selectedDevice = dev
-                        viewModel.connect(to: dev, maxSize: maxResolution, bitRate: bitRateMbps * 1_000_000, maxFps: maxFps)
+                        viewModel.connect(to: dev, maxSize: maxResolution, bitRate: bitRateMbps * 1_000_000, maxFps: maxFps, enableAudio: enableAudio)
                     }
                     .disabled(manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }

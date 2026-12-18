@@ -10,6 +10,7 @@ public struct ScrcpyVideoConfig: Sendable {
 public enum ScrcpySessionEvent: Sendable {
     case connected(ScrcpyVideoConfig)
     case videoFrame(ScrcpyVideoFrame)
+    case audioFrame(Data)
     case clipboardUpdated(String)
     case disconnected(Error?)
 }
@@ -23,11 +24,15 @@ public actor ScrcpySession {
 
     private var shellStream: ADBStream?
     private var videoStream: ADBStream?
+    private var audioStream: ADBStream?
     private var controlStream: ADBStream?
 
+    private var shellLogTask: Task<Void, Never>?
     private var videoTask: Task<Void, Never>?
+    private var audioTask: Task<Void, Never>?
     private var controlTask: Task<Void, Never>?
     private var isStopped = false
+    private var lastServerLog = ""
 
     public init(connection: ADBConnection) {
         self.connection = connection
@@ -35,43 +40,67 @@ public actor ScrcpySession {
         self.scidHex = String(format: "%08x", rand)
     }
 
-    /// Pushes `scrcpy-server`, launches it via `app_process`, connects video & control sockets,
-    /// and returns an `AsyncStream` of video frames and device clipboard events.
+    /// Pushes `scrcpy-server` (if needed), launches it via `app_process`, connects video, audio & control sockets,
+    /// and returns an `AsyncStream` of video frames, PCM audio frames, and device clipboard events.
     public func start(
         serverBinary: Data,
-        maxSize: Int = 1280,
-        bitRate: Int = 4_000_000,
-        maxFps: Int = 60,
+        maxSize: Int = 0,
+        bitRate: Int = 12_000_000,
+        maxFps: Int = 120,
+        enableAudio: Bool = true,
         onStatus: (@Sendable (String) -> Void)? = nil
     ) async throws -> AsyncStream<ScrcpySessionEvent> {
-        // 1. Push scrcpy-server.jar to /data/local/tmp/scrcpy-server.jar
-        onStatus?("正在推送投屏服务到手机…")
-        let sync = ADBSyncClient(connection: connection)
-        try await sync.pushFile(data: serverBinary, remotePath: Self.serverRemotePath, mode: 0o100644)
+        // 1. Push scrcpy-server.jar only if missing or size differs
+        let sizeStr = (try? await connection.shell("stat -c %s \(Self.serverRemotePath) 2>/dev/null || echo 0"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
+        if Int(sizeStr) != serverBinary.count {
+            onStatus?("正在推送投屏服务到手机…")
+            let sync = ADBSyncClient(connection: connection)
+            try await sync.pushFile(data: serverBinary, remotePath: Self.serverRemotePath, mode: 0o100644)
+        }
 
         // 2. Launch scrcpy-server in background shell stream
         onStatus?("正在启动 scrcpy-server…")
-        let cmd = [
+        var args = [
             "CLASSPATH=\(Self.serverRemotePath)",
             "app_process", "/", "com.genymobile.scrcpy.Server", Self.serverVersion,
             "tunnel_forward=true",
-            "audio=false",
             "control=true",
             "video_codec=h264",
-            "video_codec_options=i-frame-interval=1",
+            "video_codec_options=i-frame-interval=3",
             "max_size=\(maxSize)",
             "video_bit_rate=\(bitRate)",
             "max_fps=\(maxFps)",
-            "cleanup=true",
+            "cleanup=false",
             "send_dummy_byte=true",
             "send_device_meta=true",
             "send_codec_meta=true",
             "send_frame_meta=true",
             "scid=\(scidHex)"
-        ].joined(separator: " ")
+        ]
+        if enableAudio {
+            args.append("audio=true")
+            args.append("audio_codec=raw")
+        } else {
+            args.append("audio=false")
+        }
 
-        let shell = try await connection.openStream(destination: "shell:\(cmd)")
+        let shell = try await connection.openStream(destination: "shell:\(args.joined(separator: " "))")
         self.shellStream = shell
+        self.lastServerLog = ""
+        self.shellLogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let chunk = try await shell.readAvailable()
+                    if chunk.isEmpty { break }
+                    if let text = String(data: chunk, encoding: .utf8) {
+                        await self?.appendServerLog(text)
+                    }
+                } catch {
+                    break
+                }
+            }
+        }
 
         // 3. Connect video socket and read ONLY the 1 dummy byte first
         onStatus?("正在建立视频通道…")
@@ -80,12 +109,21 @@ public actor ScrcpySession {
         self.videoStream = vStream
         _ = try await vStream.readExact(1)
 
-        // 4. Connect control socket BEFORE reading device/codec meta (scrcpy-server waits for control socket first)
+        // 4. Connect audio socket (if enabled) BEFORE control socket (scrcpy accept order: video -> audio -> control)
+        var aStream: ADBStream?
+        if enableAudio {
+            onStatus?("正在建立音频通道…")
+            let audioSock = try await openSocketWithRetry(destination: socketDest)
+            self.audioStream = audioSock
+            aStream = audioSock
+        }
+
+        // 5. Connect control socket BEFORE reading device/codec meta
         onStatus?("正在建立控制通道…")
         let cStream = try await openSocketWithRetry(destination: socketDest)
         self.controlStream = cStream
 
-        // 5. Now read 64-byte device name + 12-byte codec meta from video socket
+        // 6. Now read 64-byte device name + 12-byte video codec meta
         onStatus?("正在等待视频流元数据…")
         let nameData = try await vStream.readExact(64)
         let deviceName = String(data: nameData.prefix(while: { $0 != 0 }), encoding: .utf8) ?? "Android"
@@ -121,6 +159,29 @@ public actor ScrcpySession {
                 }
             }
 
+            if let aStream {
+                self.audioTask = Task {
+                    do {
+                        let audioCodecBytes = try await aStream.readExact(4)
+                        let audioCodecId = audioCodecBytes.readUInt32BE(at: 0)
+                        // 0 = disabled, 1 = error
+                        if audioCodecId == 0 || audioCodecId == 1 {
+                            return
+                        }
+                        while !Task.isCancelled {
+                            let headerBytes = try await aStream.readExact(12)
+                            let header = try ScrcpyVideoPacketHeader(headerData: headerBytes)
+                            let payload = try await aStream.readExact(Int(header.payloadSize))
+                            if !header.isConfig && !payload.isEmpty {
+                                continuation.yield(.audioFrame(payload))
+                            }
+                        }
+                    } catch {
+                        // Audio stream ended; keep video & control alive
+                    }
+                }
+            }
+
             self.controlTask = Task { [weak self] in
                 guard let self else { return }
                 var rxBuffer = Data()
@@ -138,20 +199,29 @@ public actor ScrcpySession {
                         break
                     }
                 }
-                _ = self // keep weak ref pattern consistent
+                _ = self
             }
         }
     }
 
-    private func openSocketWithRetry(destination: String, maxAttempts: Int = 20) async throws -> ADBStream {
+    private func appendServerLog(_ text: String) {
+        if lastServerLog.count < 2048 {
+            lastServerLog.append(text)
+        }
+    }
+
+    private func openSocketWithRetry(destination: String, maxAttempts: Int = 75) async throws -> ADBStream {
         var lastError: Error = ADBError.streamOpenFailed("Could not open \(destination)")
         for _ in 0..<maxAttempts {
             do {
                 return try await connection.openStream(destination: destination)
             } catch {
                 lastError = error
-                try await Task.sleep(nanoseconds: 150_000_000) // 150ms
+                try await Task.sleep(nanoseconds: 40_000_000) // 40ms
             }
+        }
+        if !lastServerLog.isEmpty {
+            throw ADBError.streamOpenFailed("\(lastError.localizedDescription)\nServer: \(lastServerLog.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
         throw lastError
     }
@@ -165,14 +235,20 @@ public actor ScrcpySession {
 
     public func stop() async {
         isStopped = true
+        shellLogTask?.cancel()
         videoTask?.cancel()
+        audioTask?.cancel()
         controlTask?.cancel()
+        shellLogTask = nil
         videoTask = nil
+        audioTask = nil
         controlTask = nil
         await videoStream?.close()
+        await audioStream?.close()
         await controlStream?.close()
         await shellStream?.close()
         videoStream = nil
+        audioStream = nil
         controlStream = nil
         shellStream = nil
     }

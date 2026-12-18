@@ -11,8 +11,8 @@ struct RemoteScreenView: View {
     @State private var showControls = true
     @State private var showKeyboardSheet = false
     @State private var showFileManager = false
-    @State private var orbOffset: CGSize = .zero
-    @State private var orbDragBase: CGSize = .zero
+    @State private var orbPosition: CGPoint?
+    @State private var orbDragStart: CGPoint?
 
     var body: some View {
         ZStack {
@@ -66,39 +66,42 @@ struct RemoteScreenView: View {
     }
 
     private var floatingOrbOverlay: some View {
-        VStack {
-            HStack {
-                Spacer()
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showControls = true
-                    }
-                } label: {
+        GeometryReader { geo in
+            let defaultPos = CGPoint(x: geo.size.width - 28, y: geo.size.height * 0.45)
+            let currentPos = orbPosition ?? defaultPos
+
+            Circle()
+                .fill(.black.opacity(0.45))
+                .frame(width: 40, height: 40)
+                .overlay(
                     Image(systemName: "ellipsis")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(.black.opacity(0.45), in: Circle())
-                        .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.8))
-                }
-                .opacity(0.45)
-                .offset(orbOffset)
+                )
+                .overlay(Circle().stroke(.white.opacity(0.28), lineWidth: 1))
+                .opacity(0.55)
+                .position(currentPos)
                 .gesture(
-                    DragGesture()
+                    DragGesture(minimumDistance: 0)
                         .onChanged { value in
-                            orbOffset = CGSize(
-                                width: orbDragBase.width + value.translation.width,
-                                height: orbDragBase.height + value.translation.height
-                            )
+                            let start = orbDragStart ?? currentPos
+                            if orbDragStart == nil {
+                                orbDragStart = currentPos
+                            }
+                            let nextX = min(max(24, start.x + value.translation.width), geo.size.width - 24)
+                            let nextY = min(max(44, start.y + value.translation.height), geo.size.height - 44)
+                            orbPosition = CGPoint(x: nextX, y: nextY)
                         }
-                        .onEnded { _ in
-                            orbDragBase = orbOffset
+                        .onEnded { value in
+                            let dist = hypot(value.translation.width, value.translation.height)
+                            orbDragStart = nil
+                            if dist < 6 {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showControls = true
+                                }
+                            }
                         }
                 )
-            }
-            .padding(.top, 12)
-            .padding(.trailing, 12)
-            Spacer()
         }
     }
 
@@ -209,6 +212,9 @@ struct RemoteScreenView: View {
                 }
                 controlButton(icon: "folder", label: "文件") {
                     showFileManager = true
+                }
+                controlButton(icon: viewModel.isMuted ? "speaker.slash" : "speaker.wave.2", label: viewModel.isMuted ? "取消静音" : "静音") {
+                    viewModel.toggleMute()
                 }
                 Divider().frame(height: 24).background(.white.opacity(0.3))
                 controlButton(icon: "speaker.plus", label: "音量+") {

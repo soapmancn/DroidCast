@@ -21,6 +21,7 @@ final class H264PlayerUIView: UIView {
     private var lastSPS: Data?
     private var lastPPS: Data?
     private var needsKeyframe = false
+    private var displayLink: CADisplayLink?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -32,6 +33,30 @@ final class H264PlayerUIView: UIView {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            startProMotionHint()
+        } else {
+            stopProMotionHint()
+        }
+    }
+
+    private func startProMotionHint() {
+        guard displayLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(onDisplayLinkTick))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func stopProMotionHint() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func onDisplayLinkTick() {}
 
     func enqueue(_ frame: ScrcpyVideoFrame) {
         decodeQueue.async { [weak self] in

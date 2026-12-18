@@ -17,6 +17,7 @@ final class RemoteControlViewModel: ObservableObject {
     @Published private(set) var videoSize: CGSize = CGSize(width: 1080, height: 2400)
     @Published var androidClipboard: String = ""
     @Published var isScreenOff = false
+    @Published var isMuted = false
     @Published private(set) var isTLSPortError = false
 
     let playerView = H264PlayerUIView()
@@ -24,12 +25,16 @@ final class RemoteControlViewModel: ObservableObject {
     private var connection: ADBConnection?
     private var session: ScrcpySession?
     private var eventTask: Task<Void, Never>?
+    private var controlSenderTask: Task<Void, Never>?
+    private var controlContinuation: AsyncStream<ScrcpyControlMessage>.Continuation?
+    private let audioPlayer = PCMAudioPlayer()
     private var clipboardSequence: UInt64 = 1
 
     private var lastDevice: DiscoveredDevice?
     private var lastMaxSize: Int = 0
     private var lastBitRate: Int = 12_000_000
-    private var lastMaxFps: Int = 60
+    private var lastMaxFps: Int = 120
+    private var lastEnableAudio: Bool = true
     private var lastFrameAt: Date?
 
     init() {
@@ -38,12 +43,19 @@ final class RemoteControlViewModel: ObservableObject {
         }
     }
 
-    func connect(to device: DiscoveredDevice, maxSize: Int = 0, bitRate: Int = 12_000_000, maxFps: Int = 60) {
+    func connect(
+        to device: DiscoveredDevice,
+        maxSize: Int = 0,
+        bitRate: Int = 12_000_000,
+        maxFps: Int = 120,
+        enableAudio: Bool = true
+    ) {
         disconnect()
         lastDevice = device
         lastMaxSize = maxSize
         lastBitRate = bitRate
         lastMaxFps = maxFps
+        lastEnableAudio = enableAudio
         lastFrameAt = nil
 
         isTLSPortError = false
@@ -71,15 +83,30 @@ final class RemoteControlViewModel: ObservableObject {
                 let scrcpy = ScrcpySession(connection: conn)
                 self.session = scrcpy
 
+                let (ctrlStream, ctrlCont) = AsyncStream.makeStream(of: ScrcpyControlMessage.self)
+                self.controlContinuation = ctrlCont
+                self.controlSenderTask = Task { [weak scrcpy] in
+                    for await msg in ctrlStream {
+                        if Task.isCancelled { break }
+                        try? await scrcpy?.sendControl(msg)
+                    }
+                }
+
                 let events = try await scrcpy.start(
                     serverBinary: serverData,
                     maxSize: maxSize,
                     bitRate: bitRate,
-                    maxFps: maxFps
+                    maxFps: maxFps,
+                    enableAudio: enableAudio
                 ) { [weak self] status in
                     Task { @MainActor in
                         self?.state = .connecting(status)
                     }
+                }
+
+                if enableAudio {
+                    audioPlayer.setMuted(isMuted)
+                    audioPlayer.start()
                 }
 
                 for await event in events {
@@ -97,6 +124,9 @@ final class RemoteControlViewModel: ObservableObject {
                     case .videoFrame(let frame):
                         self.lastFrameAt = Date()
                         self.playerView.enqueue(frame)
+
+                    case .audioFrame(let pcm):
+                        self.audioPlayer.enqueuePCM16(pcm)
 
                     case .clipboardUpdated(let text):
                         self.androidClipboard = text
@@ -126,16 +156,18 @@ final class RemoteControlViewModel: ObservableObject {
     func handleForegroundReturn() {
         guard let device = lastDevice else { return }
         playerView.recoverAfterForeground()
+        if lastEnableAudio {
+            audioPlayer.restartIfNeeded()
+        }
 
         switch state {
         case .error, .idle:
-            connect(to: device, maxSize: lastMaxSize, bitRate: lastBitRate, maxFps: lastMaxFps)
+            connect(to: device, maxSize: lastMaxSize, bitRate: lastBitRate, maxFps: lastMaxFps, enableAudio: lastEnableAudio)
         case .connected:
             let checkTime = Date()
             if !isScreenOff {
                 sendControl(.setScreenPowerMode(.normal))
             }
-            // If iOS suspended the socket while backgrounded and no new frames arrive within 2.5s, reconnect automatically
             Task {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled else { return }
@@ -143,7 +175,7 @@ final class RemoteControlViewModel: ObservableObject {
                     return
                 }
                 if case .connected = self.state {
-                    self.connect(to: device, maxSize: self.lastMaxSize, bitRate: self.lastBitRate, maxFps: self.lastMaxFps)
+                    self.connect(to: device, maxSize: self.lastMaxSize, bitRate: self.lastBitRate, maxFps: self.lastMaxFps, enableAudio: self.lastEnableAudio)
                 }
             }
         case .connecting:
@@ -154,6 +186,12 @@ final class RemoteControlViewModel: ObservableObject {
     func disconnect() {
         eventTask?.cancel()
         eventTask = nil
+        controlContinuation?.finish()
+        controlContinuation = nil
+        controlSenderTask?.cancel()
+        controlSenderTask = nil
+        audioPlayer.stop()
+
         let currentSession = session
         let currentConn = connection
         session = nil
@@ -167,7 +205,12 @@ final class RemoteControlViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Touch & Key Controls
+    // MARK: - Touch, Audio & Key Controls
+
+    func toggleMute() {
+        isMuted.toggle()
+        audioPlayer.setMuted(isMuted)
+    }
 
     func sendTouch(action: AndroidMotionAction, x: Int32, y: Int32) {
         let w = UInt16(max(1, Int(videoSize.width)))
@@ -228,10 +271,7 @@ final class RemoteControlViewModel: ObservableObject {
     }
 
     private func sendControl(_ msg: ScrcpyControlMessage) {
-        guard let session else { return }
-        Task {
-            try? await session.sendControl(msg)
-        }
+        controlContinuation?.yield(msg)
     }
 
     // MARK: - File Transfer
