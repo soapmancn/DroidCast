@@ -103,7 +103,8 @@ public final class ADBKeyPair: @unchecked Sendable {
             throw ADBError.keyGenerationFailed(desc)
         }
 
-        let (modulusBE, exponent) = try parsePKCS1RSAPublicKey(derData)
+        let (modulusData, exponent) = try parsePKCS1RSAPublicKey(derData)
+        let modulusBE = [UInt8](modulusData)
         guard modulusBE.count == 256 else {
             throw ADBError.keyGenerationFailed("Expected 256-byte modulus, got \(modulusBE.count)")
         }
