@@ -12,7 +12,7 @@ public actor ADBConnection {
 
     private var nextLocalId: UInt32 = 1
     private var streams: [UInt32: ADBStream] = [:]
-    private var pendingOpens: [UInt32: CheckedContinuation<(remoteId: UInt32, delayedAckWindow: Int?), Error>] = [:]
+    private var pendingOpens: [UInt32: CheckedContinuation<ADBStream, Error>] = [:]
     private var cnxnContinuation: CheckedContinuation<String, Error>?
     private var pendingHandshakeResult: Result<String, Error>?
     private var statusHandler: (@Sendable (String) -> Void)?
@@ -172,7 +172,9 @@ public actor ADBConnection {
 
         let openArg1: UInt32 = supportsDelayedAck ? Self.initialDelayedAckBytes : 0
 
-        let openResult: (remoteId: UInt32, delayedAckWindow: Int?) = try await withThrowingTaskGroup(of: (remoteId: UInt32, delayedAckWindow: Int?).self) { group in
+        // The stream is created and registered inside the OKAY handler (same actor turn), so a WRTE that
+        // arrives in the same TCP chunk right after the OKAY (e.g. scrcpy's dummy byte) is never dropped.
+        let stream: ADBStream = try await withThrowingTaskGroup(of: ADBStream.self) { group in
             group.addTask {
                 try await withTaskCancellationHandler {
                     try await withCheckedThrowingContinuation { cont in
@@ -194,13 +196,6 @@ public actor ADBConnection {
             return result
         }
 
-        let stream = ADBStream(
-            localId: localId,
-            remoteId: openResult.remoteId,
-            delayedAckWindow: openResult.delayedAckWindow,
-            connection: self
-        )
-        streams[localId] = stream
         return stream
     }
 
@@ -208,7 +203,7 @@ public actor ADBConnection {
         localId: UInt32,
         arg1: UInt32,
         payload: Data,
-        cont: CheckedContinuation<(remoteId: UInt32, delayedAckWindow: Int?), Error>
+        cont: CheckedContinuation<ADBStream, Error>
     ) async {
         guard isConnected else {
             cont.resume(throwing: ADBError.connectionClosed)
@@ -349,9 +344,15 @@ public actor ADBConnection {
                 let window: Int? = supportsDelayedAck
                     ? (packet.payload.count >= 4 ? ackBytes : Int(Self.initialDelayedAckBytes))
                     : nil
-                openCont.resume(returning: (remoteId, window))
+                let stream = ADBStream(localId: localId, remoteId: remoteId, delayedAckWindow: window, connection: self)
+                streams[localId] = stream
+                openCont.resume(returning: stream)
             } else if let stream = streams[localId] {
                 await stream.didReceiveOkay(ackBytes: ackBytes)
+            } else {
+                // OKAY for an open that already timed out/was cancelled: close it on the device side.
+                let pkt = ADBPacket(command: .clse, arg0: localId, arg1: remoteId)
+                transport?.send(pkt.serialize())
             }
 
         case .wrte:

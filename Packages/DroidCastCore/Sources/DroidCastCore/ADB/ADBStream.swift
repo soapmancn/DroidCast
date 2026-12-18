@@ -98,12 +98,15 @@ public actor ADBStream {
         }
     }
 
-    private func waitForReadable() async throws {
+    /// Suspends until at least `minimum` unread bytes are buffered (or the stream closes).
+    /// Resuming early with fewer bytes would make callers loop without ever releasing the actor,
+    /// which starves `didReceiveData` and freezes the whole connection.
+    private func waitForReadable(minimum: Int) async throws {
         try Task.checkCancellation()
         let waiterId = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                if unreadCount > 0 || isClosed {
+                if unreadCount >= minimum || isClosed {
                     cont.resume()
                 } else {
                     readWaiters.append((waiterId, cont))
@@ -122,7 +125,7 @@ public actor ADBStream {
             if isClosed {
                 throw ADBError.streamClosed
             }
-            try await waitForReadable()
+            try await waitForReadable(minimum: count)
         }
         let start = buffer.startIndex + readOffset
         let chunk = Data(buffer[start ..< (start + count)])
@@ -138,7 +141,7 @@ public actor ADBStream {
             if isClosed {
                 return Data()
             }
-            try await waitForReadable()
+            try await waitForReadable(minimum: 1)
         }
         let start = buffer.startIndex + readOffset
         let chunk = Data(buffer[start ..< buffer.endIndex])

@@ -119,7 +119,7 @@ final class RemoteControlViewModel: ObservableObject {
 
                 let (ctrlStream, ctrlCont) = AsyncStream.makeStream(of: ScrcpyControlMessage.self)
                 self.controlContinuation = ctrlCont
-                self.controlSenderTask = Task { [weak scrcpy] in
+                self.controlSenderTask = Task.detached(priority: .userInitiated) { [weak scrcpy] in
                     for await msg in ctrlStream {
                         if Task.isCancelled { break }
                         try? await scrcpy?.sendControl(msg)

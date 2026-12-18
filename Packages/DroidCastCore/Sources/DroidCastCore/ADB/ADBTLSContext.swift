@@ -75,6 +75,10 @@ public final class ADBTLSContext: @unchecked Sendable {
         // Android adbd uses self-signed certificates verified via SPAKE2 / pairing trust
         CNIOBoringSSL_SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nil)
 
+        // Our I/O loop retries SSL_write from a Data buffer that may grow/reallocate between attempts.
+        // Without these modes BoringSSL fails the retry with BAD_WRITE_RETRY and the connection dies.
+        _ = CNIOBoringSSL_SSL_CTX_set_mode(ctx, UInt32(SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER))
+
         guard CNIOBoringSSL_SSL_CTX_use_certificate(ctx, x509) == 1,
               CNIOBoringSSL_SSL_CTX_use_PrivateKey(ctx, evpKey) == 1,
               CNIOBoringSSL_SSL_CTX_check_private_key(ctx) == 1 else {

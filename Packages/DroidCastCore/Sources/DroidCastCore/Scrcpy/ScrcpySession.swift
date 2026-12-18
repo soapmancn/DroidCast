@@ -54,9 +54,12 @@ public actor ScrcpySession {
         onVideoFrame: (@Sendable (ScrcpyVideoFrame) -> Void)? = nil,
         onAudioFrame: (@Sendable (Data) -> Void)? = nil
     ) async throws -> AsyncStream<ScrcpySessionEvent> {
-        // 1. Wake device, clean any zombie scrcpy-server, and check cached jar size (4s timeout)
-        let preCheckCmd = "pkill -f com.genymobile.scrcpy.Server 2>/dev/null; input keyevent KEYCODE_WAKEUP 2>/dev/null; stat -c %s \(Self.serverRemotePath) 2>/dev/null || echo 0"
-        let sizeStr = (try? await withTimeout(seconds: 4, label: "唤醒设备超时") { [connection] in
+        // 1. Clean any zombie scrcpy-server and check cached jar size (4s timeout).
+        //    `[S]erver` keeps pkill from matching (and killing) this very `sh -c` command line,
+        //    which previously swallowed the `stat` output and forced a re-push on every connect.
+        //    No `input keyevent` here: it spawns a slow Java process and scrcpy already powers the screen on.
+        let preCheckCmd = "pkill -f 'com.genymobile.scrcpy.[S]erver' 2>/dev/null; stat -c %s \(Self.serverRemotePath) 2>/dev/null || echo 0"
+        let sizeStr = (try? await withTimeout(seconds: 4, label: "检查投屏服务超时") { [connection] in
             try await connection.shell(preCheckCmd)
         })?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
         if Int(sizeStr) != serverBinary.count {
@@ -151,8 +154,8 @@ public actor ScrcpySession {
         return AsyncStream { continuation in
             continuation.yield(.connected(config))
 
-            self.videoTask = Task { [weak self] in
-                guard let self else { return }
+            // Hot read loops run detached so every packet no longer hops back onto the ScrcpySession actor.
+            self.videoTask = Task.detached(priority: .userInitiated) { [weak self] in
                 do {
                     while !Task.isCancelled {
                         let headerBytes = try await vStream.readExact(12)
@@ -171,14 +174,14 @@ public actor ScrcpySession {
                         }
                     }
                 } catch {
-                    let stopped = await self.isStopped
+                    let stopped = await self?.isStopped ?? true
                     continuation.yield(.disconnected(stopped ? nil : error))
                     continuation.finish()
                 }
             }
 
             if let aStream {
-                self.audioTask = Task {
+                self.audioTask = Task.detached(priority: .userInitiated) {
                     do {
                         let audioCodecBytes = try await aStream.readExact(4)
                         let audioCodecId = audioCodecBytes.readUInt32BE(at: 0)
@@ -204,8 +207,7 @@ public actor ScrcpySession {
                 }
             }
 
-            self.controlTask = Task { [weak self] in
-                guard let self else { return }
+            self.controlTask = Task.detached(priority: .userInitiated) {
                 var rxBuffer = Data()
                 while !Task.isCancelled {
                     do {
@@ -221,7 +223,6 @@ public actor ScrcpySession {
                         break
                     }
                 }
-                _ = self
             }
         }
     }

@@ -135,6 +135,9 @@ final class ADBSocketTransport: @unchecked Sendable {
         _ = fcntl(connectedFD, F_SETFL, flags | O_NONBLOCK)
         let pFlags = fcntl(pipeFDs[0], F_GETFL, 0)
         _ = fcntl(pipeFDs[0], F_SETFL, pFlags | O_NONBLOCK)
+        // Non-blocking write end: a full pipe just means the I/O loop is already scheduled to wake.
+        let wFlags = fcntl(pipeFDs[1], F_GETFL, 0)
+        _ = fcntl(pipeFDs[1], F_SETFL, wFlags | O_NONBLOCK)
 
         self.fd = connectedFD
         self.wakeReadFD = pipeFDs[0]
