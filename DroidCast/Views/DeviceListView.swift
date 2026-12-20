@@ -19,6 +19,7 @@ struct DeviceListView: View {
     @AppStorage("videoCodec") private var videoCodecRaw = ScrcpyVideoCodec.h265.rawValue
     @AppStorage("enableAudio") private var enableAudio = true
     @AppStorage("autoUnlockEnabled") private var autoUnlockEnabled = false
+    @AppStorage("autoTurnOffScreen") private var autoTurnOffScreen = true
 
     var body: some View {
         NavigationStack {
@@ -68,7 +69,7 @@ struct DeviceListView: View {
                                     Text("\(maxResolution == 0 ? "原画" : "\(maxResolution)p") · \(maxFps) FPS · \(videoCodecRaw.uppercased()) · \(bitRateMbps)M")
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(.primary)
-                                    Text(autoUnlockEnabled ? "已开启连接时自动解锁" : "自动解锁未开启 · 点击配置")
+                                    Text("\(autoTurnOffScreen ? "自动熄屏" : "保持亮屏") · \(autoUnlockEnabled ? "自动解锁" : "手动解锁")")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }

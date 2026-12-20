@@ -172,7 +172,7 @@ final class RemoteControlViewModel: ObservableObject {
                             self.playerView.videoSize = newSize
                         }
                         self.state = .connected
-                        self.autoUnlockIfNeeded()
+                        self.handlePostConnectAutomation()
 
                     case .videoFrame(let frame):
                         self.lastFrameTimestamp.updateNow()
@@ -253,7 +253,7 @@ final class RemoteControlViewModel: ObservableObject {
             if !isScreenOff {
                 sendControl(.setScreenPowerMode(.normal))
             }
-            autoUnlockIfNeeded()
+            autoUnlockIfNeeded(reTurnOffScreenAfterUnlock: true)
             Task {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled else { return }
@@ -299,12 +299,63 @@ final class RemoteControlViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Auto-Unlock & Controls
+    // MARK: - Auto-Unlock, Auto Screen-Off & Controls
 
-    func autoUnlockIfNeeded() {
+    func handlePostConnectAutomation() {
+        let unlockEnabled = UserDefaults.standard.bool(forKey: "autoUnlockEnabled")
+        let turnOffScreen = UserDefaults.standard.object(forKey: "autoTurnOffScreen") as? Bool ?? true
+        let pin = UnlockPINStore.loadPIN()
+        let swipeUp = UserDefaults.standard.object(forKey: "autoUnlockSwipeUp") as? Bool ?? true
+        let w = Int(videoSize.width)
+        let h = Int(videoSize.height)
+
+        Task {
+            if unlockEnabled && !pin.isEmpty, let conn = connection {
+                let locked = await conn.isDeviceLocked()
+                if locked {
+                    self.unlockStatusMessage = "正在自动解锁…"
+                    try? await conn.unlockDevice(pin: pin, swipeUp: swipeUp, width: w, height: h)
+                    self.unlockStatusMessage = "已发送解锁密码"
+                    try? await Task.sleep(nanoseconds: 550_000_000)
+                }
+            }
+            if turnOffScreen {
+                self.isScreenOff = true
+                self.sendControl(.setScreenPowerMode(.off))
+            }
+            if self.unlockStatusMessage != nil {
+                try? await Task.sleep(nanoseconds: 1_400_000_000)
+                self.unlockStatusMessage = nil
+            }
+        }
+    }
+
+    func autoUnlockIfNeeded(reTurnOffScreenAfterUnlock: Bool = false) {
         let enabled = UserDefaults.standard.bool(forKey: "autoUnlockEnabled")
         guard enabled else { return }
-        unlockDeviceNow(onlyIfLocked: true)
+        let turnOffScreen = UserDefaults.standard.object(forKey: "autoTurnOffScreen") as? Bool ?? true
+        let pin = UnlockPINStore.loadPIN()
+        guard !pin.isEmpty, let conn = connection else { return }
+        let swipeUp = UserDefaults.standard.object(forKey: "autoUnlockSwipeUp") as? Bool ?? true
+        let w = Int(videoSize.width)
+        let h = Int(videoSize.height)
+
+        Task {
+            let locked = await conn.isDeviceLocked()
+            guard locked else { return }
+            self.unlockStatusMessage = "正在自动解锁…"
+            try? await conn.unlockDevice(pin: pin, swipeUp: swipeUp, width: w, height: h)
+            self.unlockStatusMessage = "已发送解锁密码"
+            if reTurnOffScreenAfterUnlock && turnOffScreen {
+                try? await Task.sleep(nanoseconds: 550_000_000)
+                self.isScreenOff = true
+                self.sendControl(.setScreenPowerMode(.off))
+            }
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            if self.unlockStatusMessage == "已发送解锁密码" {
+                self.unlockStatusMessage = nil
+            }
+        }
     }
 
     func unlockDeviceNow(onlyIfLocked: Bool = false) {

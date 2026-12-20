@@ -12,6 +12,7 @@ struct SettingsSheet: View {
 
     @AppStorage("autoUnlockEnabled") private var autoUnlockEnabled = false
     @AppStorage("autoUnlockSwipeUp") private var autoUnlockSwipeUp = true
+    @AppStorage("autoTurnOffScreen") private var autoTurnOffScreen = true
 
     @State private var pinInput = UnlockPINStore.loadPIN()
     @State private var savedBanner: String?
@@ -20,6 +21,7 @@ struct SettingsSheet: View {
         NavigationStack {
             Form {
                 Section {
+                    Toggle("连接后自动熄灭真机屏幕", isOn: $autoTurnOffScreen)
                     Toggle("连接时自动解锁", isOn: $autoUnlockEnabled)
                     SecureField("锁屏密码 (PIN / 字母密码)", text: $pinInput)
                         .textContentType(.password)
@@ -37,9 +39,9 @@ struct SettingsSheet: View {
                         }
                     }
                 } header: {
-                    Text("自动解锁")
+                    Text("自动化与解锁")
                 } footer: {
-                    Text(savedBanner ?? "当检测到 Android 处于锁屏黑屏状态时，自动填入保存的密码解锁。密码仅加密保存在本机 iOS 钥匙串。")
+                    Text(savedBanner ?? "连接后自动关闭手机物理屏幕（仅投屏显示）；检测到锁屏时先自动解锁再熄屏。密码仅加密保存在本机 iOS 钥匙串。")
                 }
 
                 Section("画面与性能") {
