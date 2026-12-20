@@ -57,4 +57,11 @@ final class ADBPacketTests: XCTestCase {
         XCTAssertFalse(ADBConnection.bannerSupportsFeature("device::ro.product.name=redmi;features=shell_v2,delayed_ack\0", feature: "delayed_ack\0"))
         XCTAssertFalse(ADBConnection.bannerSupportsFeature("device::ro.product.name=redmi", feature: "delayed_ack"))
     }
+
+    func testLockStateAndShellEscaping() {
+        XCTAssertTrue(ADBConnection.parseDeviceLocked(from: "deviceLocked=true\nisKeyguardShowing=false"))
+        XCTAssertTrue(ADBConnection.parseDeviceLocked(from: "mShowingLockscreen=true"))
+        XCTAssertFalse(ADBConnection.parseDeviceLocked(from: "deviceLocked=false\nisKeyguardShowing=false"))
+        XCTAssertEqual(ADBConnection.shellEscapeSingleQuotes("1234'56"), "'1234'\\''56'")
+    }
 }

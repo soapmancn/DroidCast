@@ -40,6 +40,7 @@ final class RemoteControlViewModel: ObservableObject {
     @Published private(set) var deviceName: String = "Android"
     @Published private(set) var videoSize: CGSize = CGSize(width: 1080, height: 2400)
     @Published private(set) var currentFPS: Int = 0
+    @Published private(set) var unlockStatusMessage: String?
     @Published var androidClipboard: String = ""
     @Published var isScreenOff = false
     @Published var isMuted = false
@@ -62,6 +63,10 @@ final class RemoteControlViewModel: ObservableObject {
     private var lastVideoCodec: ScrcpyVideoCodec = .h264
     private var lastEnableAudio: Bool = true
     private let lastFrameTimestamp = AtomicTimestamp()
+
+    var hasSavedUnlockPIN: Bool {
+        !UnlockPINStore.loadPIN().isEmpty
+    }
 
     init() {
         playerView.onVideoSizeChanged = { [weak self] newSize in
@@ -167,6 +172,7 @@ final class RemoteControlViewModel: ObservableObject {
                             self.playerView.videoSize = newSize
                         }
                         self.state = .connected
+                        self.autoUnlockIfNeeded()
 
                     case .videoFrame(let frame):
                         self.lastFrameTimestamp.updateNow()
@@ -247,6 +253,7 @@ final class RemoteControlViewModel: ObservableObject {
             if !isScreenOff {
                 sendControl(.setScreenPowerMode(.normal))
             }
+            autoUnlockIfNeeded()
             Task {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled else { return }
@@ -292,7 +299,35 @@ final class RemoteControlViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Touch, Audio & Key Controls
+    // MARK: - Auto-Unlock & Controls
+
+    func autoUnlockIfNeeded() {
+        let enabled = UserDefaults.standard.bool(forKey: "autoUnlockEnabled")
+        guard enabled else { return }
+        unlockDeviceNow(onlyIfLocked: true)
+    }
+
+    func unlockDeviceNow(onlyIfLocked: Bool = false) {
+        let pin = UnlockPINStore.loadPIN()
+        guard !pin.isEmpty, let conn = connection else { return }
+        let swipeUp = UserDefaults.standard.object(forKey: "autoUnlockSwipeUp") as? Bool ?? true
+        let w = Int(videoSize.width)
+        let h = Int(videoSize.height)
+
+        Task {
+            if onlyIfLocked {
+                let locked = await conn.isDeviceLocked()
+                guard locked else { return }
+            }
+            self.unlockStatusMessage = "正在自动解锁…"
+            try? await conn.unlockDevice(pin: pin, swipeUp: swipeUp, width: w, height: h)
+            self.unlockStatusMessage = "已发送解锁密码"
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if self.unlockStatusMessage == "已发送解锁密码" {
+                self.unlockStatusMessage = nil
+            }
+        }
+    }
 
     func toggleMute() {
         isMuted.toggle()

@@ -23,8 +23,11 @@ public actor ADBConnection {
     private var upgradedToTLS = false
     private var readLoopTask: Task<Void, Never>?
     private var incomingContinuation: AsyncStream<Data>.Continuation?
+    private var pendingAckBytes: [UInt32: (remoteId: UInt32, bytes: UInt32)] = [:]
+    private var ackFlushTask: Task<Void, Never>?
 
     private static let initialDelayedAckBytes: UInt32 = 4 * 1024 * 1024
+    private static let ackBatchThreshold: UInt32 = 131_072 // 128 KB
 
     public init(host: String, port: UInt16 = 5555, keyPair: ADBKeyPair) {
         self.host = host
@@ -137,6 +140,9 @@ public actor ADBConnection {
     }
 
     public func disconnect() {
+        ackFlushTask?.cancel()
+        ackFlushTask = nil
+        pendingAckBytes.removeAll()
         incomingContinuation?.finish()
         incomingContinuation = nil
         readLoopTask?.cancel()
@@ -147,6 +153,9 @@ public actor ADBConnection {
     }
 
     private func handleDisconnect(error: Error?) {
+        ackFlushTask?.cancel()
+        ackFlushTask = nil
+        pendingAckBytes.removeAll()
         isConnected = false
         let handshakeErr: Error = error ?? (upgradedToTLS ? ADBError.tlsPairingRequired : ADBError.connectionClosed)
         completeHandshake(with: .failure(handshakeErr))
@@ -233,6 +242,46 @@ public actor ADBConnection {
         return String(data: data, encoding: .utf8) ?? ""
     }
 
+    // MARK: - Device Lock Detection & Auto-Unlock
+
+    public static func parseDeviceLocked(from dumpsysOutput: String) -> Bool {
+        if dumpsysOutput.contains("deviceLocked=true")
+            || dumpsysOutput.contains("isKeyguardShowing=true")
+            || dumpsysOutput.contains("mShowingLockscreen=true")
+            || dumpsysOutput.contains("showing=true") {
+            return true
+        }
+        return false
+    }
+
+    public static func shellEscapeSingleQuotes(_ text: String) -> String {
+        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    public func isDeviceLocked() async -> Bool {
+        let cmd = "dumpsys trust 2>/dev/null | grep -m1 deviceLocked= ; dumpsys window policy 2>/dev/null | grep -E 'isKeyguardShowing|mShowingLockscreen|showing=' | head -n 4"
+        guard let output = try? await shell(cmd) else { return false }
+        return Self.parseDeviceLocked(from: output)
+    }
+
+    public func unlockDevice(pin: String, swipeUp: Bool, width: Int, height: Int) async throws {
+        guard !pin.isEmpty else { return }
+        let escaped = Self.shellEscapeSingleQuotes(pin)
+        let w = max(width, 720)
+        let h = max(height, 1280)
+        let cx = w / 2
+        let startY = (h * 4) / 5
+        let endY = h / 4
+
+        if swipeUp {
+            _ = try? await shell("input keyevent 224; input swipe \(cx) \(startY) \(cx) \(endY) 180")
+            try? await Task.sleep(nanoseconds: 350_000_000)
+        } else {
+            _ = try? await shell("input keyevent 224")
+        }
+        _ = try await shell("input text \(escaped) && input keyevent 66")
+    }
+
     // MARK: - Stream Helpers
 
     func sendWrite(localId: UInt32, remoteId: UInt32, payload: Data) async throws {
@@ -241,6 +290,9 @@ public actor ADBConnection {
     }
 
     func sendClose(localId: UInt32, remoteId: UInt32) async {
+        if let pending = pendingAckBytes.removeValue(forKey: localId), pending.bytes > 0 {
+            sendOkay(localId: localId, remoteId: pending.remoteId, ackBytes: pending.bytes)
+        }
         streams.removeValue(forKey: localId)
         let pkt = ADBPacket(command: .clse, arg0: localId, arg1: remoteId)
         try? await sendPacket(pkt)
@@ -253,6 +305,32 @@ public actor ADBConnection {
         }
         let pkt = ADBPacket(command: .okay, arg0: localId, arg1: remoteId, payload: payload)
         transport?.send(pkt.serialize())
+    }
+
+    private func queueDelayedAck(localId: UInt32, remoteId: UInt32, bytes: UInt32) {
+        let updated = (pendingAckBytes[localId]?.bytes ?? 0) &+ bytes
+        if updated >= Self.ackBatchThreshold {
+            pendingAckBytes.removeValue(forKey: localId)
+            sendOkay(localId: localId, remoteId: remoteId, ackBytes: updated)
+        } else {
+            pendingAckBytes[localId] = (remoteId, updated)
+            if ackFlushTask == nil {
+                ackFlushTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 30_000_000) // 30ms coalesce
+                    await self?.flushPendingAcks()
+                }
+            }
+        }
+    }
+
+    private func flushPendingAcks() {
+        ackFlushTask = nil
+        guard !pendingAckBytes.isEmpty else { return }
+        let snapshot = pendingAckBytes
+        pendingAckBytes.removeAll(keepingCapacity: true)
+        for (localId, entry) in snapshot where entry.bytes > 0 {
+            sendOkay(localId: localId, remoteId: entry.remoteId, ackBytes: entry.bytes)
+        }
     }
 
     // MARK: - Packet I/O
@@ -359,9 +437,8 @@ public actor ADBConnection {
             let remoteId = packet.arg0
             let localId = packet.arg1
             if let stream = streams[localId] {
-                // Send OKAY immediately before awaiting actor hop so adbd never stalls
                 if supportsDelayedAck {
-                    sendOkay(localId: localId, remoteId: remoteId, ackBytes: UInt32(packet.payload.count))
+                    queueDelayedAck(localId: localId, remoteId: remoteId, bytes: UInt32(packet.payload.count))
                 } else {
                     sendOkay(localId: localId, remoteId: remoteId, ackBytes: nil)
                 }

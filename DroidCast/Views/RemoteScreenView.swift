@@ -28,14 +28,29 @@ struct RemoteScreenView: View {
 
             overlayStatusView
 
+            if let unlockMsg = viewModel.unlockStatusMessage {
+                VStack {
+                    Text(unlockMsg)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.6))
+                        .padding(.top, 58)
+                    Spacer()
+                }
+                .transition(.opacity)
+            }
+
             if showControls {
                 VStack {
                     topBar
                     Spacer()
                     bottomControlBar
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
                 .transition(.opacity)
             } else {
                 floatingOrbOverlay
@@ -71,15 +86,16 @@ struct RemoteScreenView: View {
             let currentPos = orbPosition ?? defaultPos
 
             Circle()
-                .fill(.black.opacity(0.45))
+                .fill(.ultraThinMaterial)
                 .frame(width: 40, height: 40)
                 .overlay(
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
+                    Circle()
+                        .fill(.white.opacity(0.18))
+                        .frame(width: 18, height: 18)
                 )
-                .overlay(Circle().stroke(.white.opacity(0.28), lineWidth: 1))
-                .opacity(0.55)
+                .overlay(Circle().stroke(.white.opacity(0.32), lineWidth: 0.8))
+                .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+                .opacity(0.65)
                 .position(currentPos)
                 .gesture(
                     DragGesture(minimumDistance: 0)
@@ -111,16 +127,17 @@ struct RemoteScreenView: View {
         case .connecting(let message):
             VStack(spacing: 14) {
                 ProgressView()
-                    .scaleEffect(1.3)
+                    .scaleEffect(1.2)
                     .tint(.white)
                 Text(message)
-                    .font(.subheadline)
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
             }
             .padding(24)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(.white.opacity(0.18), lineWidth: 0.6))
 
         case .error(let message):
             VStack(spacing: 16) {
@@ -152,7 +169,8 @@ struct RemoteScreenView: View {
                 }
             }
             .padding(24)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(.white.opacity(0.18), lineWidth: 0.6))
             .padding(.horizontal, 24)
 
         case .idle, .connected:
@@ -161,35 +179,52 @@ struct RemoteScreenView: View {
     }
 
     private var topBar: some View {
-        HStack {
+        HStack(spacing: 8) {
             Button {
                 onDismiss()
             } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(.white.opacity(0.85))
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 0.6))
             }
 
             Text(viewModel.currentFPS > 0 ? "\(viewModel.deviceName) · \(viewModel.currentFPS) FPS" : viewModel.deviceName)
-                .font(.caption.bold())
+                .font(.caption.weight(.medium).monospacedDigit())
                 .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(.black.opacity(0.55), in: Capsule())
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.2), lineWidth: 0.6))
 
             Spacer()
+
+            if viewModel.hasSavedUnlockPIN {
+                Button {
+                    viewModel.unlockDeviceNow(onlyIfLocked: false)
+                } label: {
+                    Image(systemName: "lock.open")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 0.6))
+                }
+            }
 
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showControls = false
                 }
             } label: {
-                Label("隐藏", systemImage: "eye.slash")
-                    .font(.caption.bold())
+                Image(systemName: "eye.slash")
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.black.opacity(0.55), in: Capsule())
+                    .frame(width: 30, height: 30)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 0.6))
             }
         }
     }
@@ -206,7 +241,7 @@ struct RemoteScreenView: View {
                 controlButton(icon: "square.on.square", label: "多任务") {
                     viewModel.pressKey(.appSwitch)
                 }
-                Divider().frame(height: 24).background(.white.opacity(0.3))
+                Divider().frame(height: 22).background(.white.opacity(0.25))
                 controlButton(icon: "keyboard", label: "输入/剪贴") {
                     showKeyboardSheet = true
                 }
@@ -216,7 +251,7 @@ struct RemoteScreenView: View {
                 controlButton(icon: viewModel.isMuted ? "speaker.slash" : "speaker.wave.2", label: viewModel.isMuted ? "取消静音" : "静音") {
                     viewModel.toggleMute()
                 }
-                Divider().frame(height: 24).background(.white.opacity(0.3))
+                Divider().frame(height: 22).background(.white.opacity(0.25))
                 controlButton(icon: "speaker.plus", label: "音量+") {
                     viewModel.pressKey(.volumeUp)
                 }
@@ -239,19 +274,20 @@ struct RemoteScreenView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(.white.opacity(0.2), lineWidth: 0.6))
     }
 
     private func controlButton(icon: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.system(size: 18, weight: .medium))
+                    .font(.system(size: 17, weight: .medium))
                 Text(label)
-                    .font(.system(size: 10))
+                    .font(.system(size: 10, weight: .medium))
             }
             .foregroundStyle(.white)
-            .frame(minWidth: 44)
+            .frame(minWidth: 42)
         }
     }
 }

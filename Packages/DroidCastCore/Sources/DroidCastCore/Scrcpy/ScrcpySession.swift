@@ -68,62 +68,44 @@ public actor ScrcpySession {
             try await sync.pushFile(data: serverBinary, remotePath: Self.serverRemotePath, mode: 0o100644)
         }
 
-        // 2. Launch scrcpy-server in background shell stream
+        // 2. Launch scrcpy-server in background shell stream (unlock high-FPS MediaCodec clocks; fall back if encoder rejects extra options)
         onStatus?("正在启动 scrcpy-server…")
-        var args = [
-            "CLASSPATH=\(Self.serverRemotePath)",
-            "app_process", "/", "com.genymobile.scrcpy.Server", Self.serverVersion,
-            "tunnel_forward=true",
-            "control=true",
-            "video_codec=\(videoCodec.rawValue)",
-            "video_codec_options=i-frame-interval=3",
-            "max_size=\(maxSize)",
-            "video_bit_rate=\(bitRate)",
-            "max_fps=\(maxFps)",
-            "stay_awake=true",
-            "cleanup=false",
-            "send_dummy_byte=true",
-            "send_device_meta=true",
-            "send_codec_meta=true",
-            "send_frame_meta=true",
-            "scid=\(scidHex)"
-        ]
-        if enableAudio {
-            args.append("audio=true")
-            args.append("audio_codec=raw")
-        } else {
-            args.append("audio=false")
-        }
+        let preferredCodecOpts = "frame-rate=\(maxFps),operating-rate=\(maxFps),priority=0,i-frame-interval=3"
+        let safeCodecOpts = "i-frame-interval=3"
 
-        let shell = try await connection.openStream(destination: "shell:\(args.joined(separator: " "))")
-        self.shellStream = shell
-        self.lastServerLog = ""
-        self.shellExited = false
-        self.shellLogTask = Task { [weak self] in
-            while !Task.isCancelled {
-                do {
-                    let chunk = try await shell.readAvailable()
-                    if chunk.isEmpty { break }
-                    if let text = String(data: chunk, encoding: .utf8) {
-                        await self?.appendServerLog(text)
-                    }
-                } catch {
-                    break
-                }
+        let vStream: ADBStream
+        do {
+            vStream = try await launchAndConnectVideo(
+                maxSize: maxSize,
+                bitRate: bitRate,
+                maxFps: maxFps,
+                videoCodec: videoCodec,
+                codecOptions: preferredCodecOpts,
+                enableAudio: enableAudio,
+                onStatus: onStatus
+            )
+        } catch {
+            // If server exited immediately, retry once with safe baseline codec options
+            if shellExited {
+                await shellStream?.close()
+                shellLogTask?.cancel()
+                vStream = try await launchAndConnectVideo(
+                    maxSize: maxSize,
+                    bitRate: bitRate,
+                    maxFps: maxFps,
+                    videoCodec: videoCodec,
+                    codecOptions: safeCodecOpts,
+                    enableAudio: enableAudio,
+                    onStatus: onStatus
+                )
+            } else {
+                throw error
             }
-            await self?.markShellExited()
         }
-
-        // 3. Connect video socket and read ONLY the 1 dummy byte first
-        onStatus?("正在建立视频通道…")
-        let socketDest = "localabstract:scrcpy_\(scidHex)"
-        let vStream = try await openSocketWithRetry(destination: socketDest)
         self.videoStream = vStream
-        _ = try await withTimeout(seconds: 6, label: "等待视频通道响应超时") {
-            try await vStream.readExact(1)
-        }
 
         // 4. Connect audio socket (if enabled) BEFORE control socket (scrcpy accept order: video -> audio -> control)
+        let socketDest = "localabstract:scrcpy_\(scidHex)"
         var aStream: ADBStream?
         if enableAudio {
             onStatus?("正在建立音频通道…")
@@ -225,6 +207,68 @@ public actor ScrcpySession {
                 }
             }
         }
+    }
+
+    private func launchAndConnectVideo(
+        maxSize: Int,
+        bitRate: Int,
+        maxFps: Int,
+        videoCodec: ScrcpyVideoCodec,
+        codecOptions: String,
+        enableAudio: Bool,
+        onStatus: (@Sendable (String) -> Void)?
+    ) async throws -> ADBStream {
+        var args = [
+            "CLASSPATH=\(Self.serverRemotePath)",
+            "app_process", "/", "com.genymobile.scrcpy.Server", Self.serverVersion,
+            "tunnel_forward=true",
+            "control=true",
+            "video_codec=\(videoCodec.rawValue)",
+            "video_codec_options=\(codecOptions)",
+            "max_size=\(maxSize)",
+            "video_bit_rate=\(bitRate)",
+            "max_fps=\(maxFps)",
+            "stay_awake=true",
+            "cleanup=false",
+            "send_dummy_byte=true",
+            "send_device_meta=true",
+            "send_codec_meta=true",
+            "send_frame_meta=true",
+            "scid=\(scidHex)"
+        ]
+        if enableAudio {
+            args.append("audio=true")
+            args.append("audio_codec=raw")
+        } else {
+            args.append("audio=false")
+        }
+
+        let shell = try await connection.openStream(destination: "shell:\(args.joined(separator: " "))")
+        self.shellStream = shell
+        self.lastServerLog = ""
+        self.shellExited = false
+        self.shellLogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let chunk = try await shell.readAvailable()
+                    if chunk.isEmpty { break }
+                    if let text = String(data: chunk, encoding: .utf8) {
+                        await self?.appendServerLog(text)
+                    }
+                } catch {
+                    break
+                }
+            }
+            await self?.markShellExited()
+        }
+
+        onStatus?("正在建立视频通道…")
+        let socketDest = "localabstract:scrcpy_\(scidHex)"
+        let vStream = try await openSocketWithRetry(destination: socketDest)
+        _ = try await withTimeout(seconds: 6, label: "等待视频通道响应超时") {
+            try await vStream.readExact(1)
+        }
+        return vStream
     }
 
     private func appendServerLog(_ text: String) {
