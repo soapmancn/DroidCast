@@ -34,8 +34,7 @@ struct RemoteScreenView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.6))
+                        .liquidGlassCapsule(prominent: true)
                         .padding(.top, 58)
                     Spacer()
                 }
@@ -124,16 +123,15 @@ struct RemoteScreenView: View {
             VStack(spacing: 14) {
                 ProgressView()
                     .scaleEffect(1.2)
-                    .tint(.white)
+                    .tint(LiquidGlassPalette.accentCyan)
                 Text(message)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, 20)
             }
-            .padding(24)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(.white.opacity(0.18), lineWidth: 0.6))
+            .padding(26)
+            .liquidGlassCard(cornerRadius: 24)
 
         case .error(let message):
             VStack(spacing: 16) {
@@ -145,28 +143,50 @@ struct RemoteScreenView: View {
                     .foregroundStyle(.white)
                 Text(message)
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(.white.opacity(0.8))
                     .multilineTextAlignment(.center)
                 HStack(spacing: 12) {
-                    Button("返回") { onDismiss() }
-                        .buttonStyle(.bordered)
-                        .tint(.white)
+                    Button {
+                        onDismiss()
+                    } label: {
+                        Text("返回")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .liquidGlassCapsule()
+                    }
+                    .buttonStyle(LiquidGlassPressStyle())
+
                     if viewModel.isTLSPortError {
-                        Button("去配对") {
+                        Button {
                             onDismiss()
+                        } label: {
+                            Text("去配对")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(LiquidGlassPalette.accentCyan)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 9)
+                                .liquidGlassCapsule(prominent: true)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(LiquidGlassPressStyle())
                     } else {
-                        Button("重试") {
+                        Button {
                             viewModel.connect(to: device)
+                        } label: {
+                            Text("重试")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(LiquidGlassPalette.accentCyan)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 9)
+                                .liquidGlassCapsule(prominent: true)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(LiquidGlassPressStyle())
                     }
                 }
             }
-            .padding(24)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(.white.opacity(0.18), lineWidth: 0.6))
+            .padding(26)
+            .liquidGlassCard(cornerRadius: 24)
             .padding(.horizontal, 24)
 
         case .idle, .connected:
@@ -182,18 +202,27 @@ struct RemoteScreenView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 0.6))
+                    .frame(width: 34, height: 34)
+                    .liquidGlassCircle()
             }
+            .buttonStyle(LiquidGlassPressStyle())
 
-            Text(viewModel.currentFPS > 0 ? "\(viewModel.deviceName) · \(viewModel.currentFPS) FPS" : viewModel.deviceName)
-                .font(.caption.weight(.medium).monospacedDigit())
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.2), lineWidth: 0.6))
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(viewModel.currentFPS > 0 ? LiquidGlassPalette.emerald : LiquidGlassPalette.accentCyan)
+                    .frame(width: 6, height: 6)
+                    .shadow(
+                        color: (viewModel.currentFPS > 0 ? LiquidGlassPalette.emerald : LiquidGlassPalette.accentCyan).opacity(0.85),
+                        radius: 4
+                    )
+                Text(viewModel.currentFPS > 0 ? "\(viewModel.deviceName) · \(viewModel.currentFPS) FPS" : viewModel.deviceName)
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8)
+            .liquidGlassCapsule()
 
             Spacer()
 
@@ -204,10 +233,10 @@ struct RemoteScreenView: View {
                     Image(systemName: "lock.open")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 30, height: 30)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 0.6))
+                        .frame(width: 34, height: 34)
+                        .liquidGlassCircle()
                 }
+                .buttonStyle(LiquidGlassPressStyle())
             }
 
             Button {
@@ -218,10 +247,10 @@ struct RemoteScreenView: View {
                 Image(systemName: "eye.slash")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 0.6))
+                    .frame(width: 34, height: 34)
+                    .liquidGlassCircle()
             }
+            .buttonStyle(LiquidGlassPressStyle())
         }
     }
 
@@ -237,7 +266,7 @@ struct RemoteScreenView: View {
                 controlButton(icon: "square.on.square", label: "多任务") {
                     viewModel.pressKey(.appSwitch)
                 }
-                Divider().frame(height: 22).background(.white.opacity(0.25))
+                Divider().frame(height: 22).background(.white.opacity(0.2))
                 controlButton(icon: "keyboard", label: "输入/剪贴") {
                     showKeyboardSheet = true
                 }
@@ -247,7 +276,7 @@ struct RemoteScreenView: View {
                 controlButton(icon: viewModel.isMuted ? "speaker.slash" : "speaker.wave.2", label: viewModel.isMuted ? "取消静音" : "静音") {
                     viewModel.toggleMute()
                 }
-                Divider().frame(height: 22).background(.white.opacity(0.25))
+                Divider().frame(height: 22).background(.white.opacity(0.2))
                 controlButton(icon: "speaker.plus", label: "音量+") {
                     viewModel.pressKey(.volumeUp)
                 }
@@ -268,10 +297,9 @@ struct RemoteScreenView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, 11)
         }
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(.white.opacity(0.2), lineWidth: 0.6))
+        .liquidGlassCard(cornerRadius: 24)
     }
 
     private func controlButton(icon: String, label: String, action: @escaping () -> Void) -> some View {
@@ -328,10 +356,9 @@ private struct AssistiveOrbMenu: View {
                         Text(hovered.item.label)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().stroke(.white.opacity(0.28), lineWidth: 0.6))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .liquidGlassCapsule(prominent: true)
                             .position(
                                 x: min(max(60, center.x), geo.size.width - 60),
                                 y: max(40, center.y - 122)
@@ -342,35 +369,72 @@ private struct AssistiveOrbMenu: View {
                     ForEach(placements, id: \.item.id) { placement in
                         let isHovered = placement.item.id == hoveredItemId
                         Circle()
-                            .fill(isHovered ? AnyShapeStyle(Color.white.opacity(0.92)) : AnyShapeStyle(.ultraThinMaterial))
-                            .frame(width: 46, height: 46)
+                            .fill(
+                                isHovered
+                                    ? AnyShapeStyle(Color.white.opacity(0.92))
+                                    : AnyShapeStyle(.ultraThinMaterial)
+                            )
+                            .frame(width: 48, height: 48)
+                            .background {
+                                if !isHovered {
+                                    Circle().fill(
+                                        LinearGradient(
+                                            colors: [.white.opacity(0.16), .white.opacity(0.05)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        )
+                                    )
+                                }
+                            }
                             .overlay(
                                 Image(systemName: placement.item.icon)
                                     .font(.system(size: 18, weight: .semibold))
                                     .foregroundStyle(isHovered ? .black : .white)
                             )
-                            .overlay(Circle().stroke(.white.opacity(isHovered ? 0.9 : 0.3), lineWidth: 0.8))
-                            .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+                            .overlay(
+                                Circle().strokeBorder(
+                                    LinearGradient(
+                                        colors: [
+                                            .white.opacity(isHovered ? 0.95 : 0.44),
+                                            .white.opacity(isHovered ? 0.6 : 0.12),
+                                            .white.opacity(isHovered ? 0.85 : 0.24)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 0.9
+                                )
+                            )
+                            .shadow(
+                                color: isHovered ? .white.opacity(0.32) : .black.opacity(0.42),
+                                radius: isHovered ? 12 : 10,
+                                y: isHovered ? 0 : 4
+                            )
                             .scaleEffect(isHovered ? 1.22 : 1.0)
                             .position(placement.point)
                             .animation(.spring(response: 0.24, dampingFraction: 0.72), value: isHovered)
                     }
                 }
 
-                // Floating White Orb
-                Circle()
-                    .fill(.ultraThinMaterial)
-                    .frame(width: 42, height: 42)
-                    .overlay(
-                        Circle()
-                            .fill(.white.opacity(isRadialOpen ? 0.95 : 0.32))
-                            .frame(width: isRadialOpen ? 16 : 20, height: isRadialOpen ? 16 : 20)
-                    )
-                    .overlay(Circle().stroke(.white.opacity(0.4), lineWidth: 0.8))
-                    .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
-                    .scaleEffect(isPressing ? 0.9 : 1.0)
-                    .opacity(isRadialOpen || isPressing ? 0.95 : 0.65)
-                    .position(center)
+                // Floating Titanium Liquid Glass Orb
+                ZStack {
+                    Circle()
+                        .frame(width: 44, height: 44)
+                        .foregroundStyle(.clear)
+                        .liquidGlassCircle()
+
+                    Circle()
+                        .strokeBorder(.white.opacity(isRadialOpen ? 0.65 : 0.35), lineWidth: 1.2)
+                        .frame(width: 28, height: 28)
+
+                    Circle()
+                        .fill(.white.opacity(isRadialOpen ? 0.95 : 0.58))
+                        .frame(width: isRadialOpen ? 14 : 18, height: isRadialOpen ? 14 : 18)
+                        .shadow(color: .white.opacity(isRadialOpen ? 0.65 : 0.25), radius: 4)
+                }
+                .scaleEffect(isPressing ? 0.9 : 1.0)
+                .opacity(isRadialOpen || isPressing ? 0.98 : 0.72)
+                .position(center)
                     .gesture(
                         DragGesture(minimumDistance: 0, coordinateSpace: .local)
                             .onChanged { value in

@@ -15,84 +15,155 @@ struct FileManagerView: View {
     @State private var downloadedFileURL: URL?
 
     var body: some View {
-        NavigationStack {
-            List {
-                if currentPath != "/" && currentPath != "/sdcard" {
-                    Button {
-                        let parent = (currentPath as NSString).deletingLastPathComponent
-                        loadDirectory(parent.isEmpty ? "/sdcard" : parent)
-                    } label: {
-                        Label("返回上一级", systemImage: "arrow.up.doc")
-                    }
-                }
+        ZStack {
+            LiquidGlassBackground()
 
-                if isLoading {
-                    HStack {
-                        ProgressView()
-                        Text("加载中…")
-                            .foregroundStyle(.secondary)
-                    }
-                } else if entries.isEmpty {
-                    Text("目录为空")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(entries) { entry in
-                        entryRow(entry)
-                    }
-                }
-            }
-            .navigationTitle(currentPath)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack {
-                        Button {
-                            showImporter = true
-                        } label: {
-                            Image(systemName: "square.and.arrow.up")
+            VStack(spacing: 0) {
+                headerBar
+
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        if currentPath != "/" && currentPath != "/sdcard" {
+                            Button {
+                                let parent = (currentPath as NSString).deletingLastPathComponent
+                                loadDirectory(parent.isEmpty ? "/sdcard" : parent)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "arrow.up.doc")
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundStyle(LiquidGlassPalette.accentCyan)
+                                        .frame(width: 24)
+                                    Text("返回上一级")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(LiquidGlassPalette.primaryText)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 14)
+                                .contentShape(Rectangle())
+                            }
+                            if isLoading || !entries.isEmpty {
+                                LiquidGlassDivider().padding(.leading, 52)
+                            }
                         }
-                        Button {
-                            loadDirectory(currentPath)
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
+
+                        if isLoading {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                    .tint(LiquidGlassPalette.accentCyan)
+                                Text("加载中…")
+                                    .font(.system(size: 14.5))
+                                    .foregroundStyle(LiquidGlassPalette.secondaryText)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 18)
+                        } else if entries.isEmpty {
+                            HStack {
+                                Text("目录为空")
+                                    .font(.system(size: 14.5))
+                                    .foregroundStyle(LiquidGlassPalette.secondaryText)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 18)
+                        } else {
+                            ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
+                                if idx > 0 {
+                                    LiquidGlassDivider().padding(.leading, 52)
+                                }
+                                entryRow(entry)
+                            }
                         }
                     }
+                    .liquidGlassCard(cornerRadius: 24)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+                    .padding(.bottom, 76)
                 }
-            }
-            .safeAreaInset(edge: .bottom) {
-                if let statusMessage {
-                    Text(statusMessage)
-                        .font(.caption)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.bottom, 8)
-                }
-            }
-            .alert("操作失败", isPresented: Binding(
-                get: { errorMessage != nil },
-                set: { if !$0 { errorMessage = nil } }
-            )) {
-                Button("好", role: .cancel) {}
-            } message: {
-                Text(errorMessage ?? "")
-            }
-            .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item]) { result in
-                handleImport(result)
-            }
-            .sheet(item: Binding(
-                get: { downloadedFileURL.map { ExportedFileItem(url: $0) } },
-                set: { if $0 == nil { downloadedFileURL = nil } }
-            )) { item in
-                ShareSheet(url: item.url)
-            }
-            .onAppear {
-                loadDirectory(currentPath)
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            if let statusMessage {
+                Text(statusMessage)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(LiquidGlassPalette.primaryText)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .liquidGlassCapsule(prominent: true)
+                    .padding(.bottom, 12)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .alert("操作失败", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(errorMessage ?? "")
+        }
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item]) { result in
+            handleImport(result)
+        }
+        .sheet(item: Binding(
+            get: { downloadedFileURL.map { ExportedFileItem(url: $0) } },
+            set: { if $0 == nil { downloadedFileURL = nil } }
+        )) { item in
+            ShareSheet(url: item.url)
+        }
+        .onAppear {
+            loadDirectory(currentPath)
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                dismiss()
+            } label: {
+                Text("关闭")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(LiquidGlassPalette.primaryText.opacity(0.9))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .liquidGlassCapsule()
+            }
+            .buttonStyle(LiquidGlassPressStyle())
+
+            Text(currentPath)
+                .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                .foregroundStyle(LiquidGlassPalette.primaryText)
+                .lineLimit(1)
+                .truncationMode(.head)
+                .frame(maxWidth: .infinity)
+
+            HStack(spacing: 16) {
+                Button {
+                    showImporter = true
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(LiquidGlassPalette.primaryText)
+                }
+                .accessibilityLabel("上传文件")
+
+                Button {
+                    loadDirectory(currentPath)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(LiquidGlassPalette.primaryText)
+                }
+                .accessibilityLabel("刷新目录")
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .liquidGlassCapsule()
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 10)
     }
 
     @ViewBuilder
@@ -101,35 +172,50 @@ struct FileManagerView: View {
             Button {
                 loadDirectory(entry.path)
             } label: {
-                HStack {
+                HStack(spacing: 12) {
                     Image(systemName: "folder.fill")
-                        .foregroundStyle(.blue)
+                        .font(.system(size: 18))
+                        .foregroundStyle(LiquidGlassPalette.accentCyan)
+                        .frame(width: 24)
                     Text(entry.name)
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(LiquidGlassPalette.primaryText)
+                        .lineLimit(1)
                     Spacer()
                     Image(systemName: "chevron.right")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LiquidGlassPalette.tertiaryText)
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .contentShape(Rectangle())
             }
         } else {
             Button {
                 downloadFile(entry)
             } label: {
-                HStack {
+                HStack(spacing: 12) {
                     Image(systemName: "doc")
-                        .foregroundStyle(.secondary)
-                    VStack(alignment: .leading) {
+                        .font(.system(size: 17))
+                        .foregroundStyle(LiquidGlassPalette.secondaryText)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(entry.name)
-                            .foregroundStyle(.primary)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(LiquidGlassPalette.primaryText)
+                            .lineLimit(1)
                         Text(ByteCountFormatter.string(fromByteCount: Int64(entry.size), countStyle: .file))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LiquidGlassPalette.secondaryText)
                     }
                     Spacer()
                     Image(systemName: "arrow.down.circle")
-                        .foregroundStyle(Color.accentColor)
+                        .font(.system(size: 18))
+                        .foregroundStyle(LiquidGlassPalette.accentCyan)
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
             }
         }
     }

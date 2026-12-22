@@ -141,6 +141,11 @@ final class LANDiscoveryService: ObservableObject {
         persistSavedDevices()
     }
 
+    func removeSavedDevice(_ device: DiscoveredDevice) {
+        savedDevices.removeAll { $0.id == device.id }
+        persistSavedDevices()
+    }
+
     private func loadSavedDevices() {
         guard let data = UserDefaults.standard.data(forKey: savedKey),
               let decoded = try? JSONDecoder().decode([DiscoveredDevice].self, from: data) else {
