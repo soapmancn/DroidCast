@@ -854,7 +854,9 @@ private final class VoiceAudioEngineController {
     private var sourceNode: AVAudioSourceNode?
     private var targetRate: Double = 16_000
     private var micMuted = false
-    private var uplinkConverter: AVAudioConverter?
+    private var resamplePhase: Double = 0
+    private var prevInSample: Float = 0
+    private var hasPrevInSample = false
     private var uplinkStaging: [Int16] = []
 
     init(jitterBuffer: DownlinkJitterBuffer) {
@@ -863,9 +865,11 @@ private final class VoiceAudioEngineController {
 
     func setMicMuted(_ muted: Bool) {
         queue.async { [weak self] in
-            self?.micMuted = muted
+            guard let self else { return }
+            self.micMuted = muted
+            self.engine?.inputNode.isVoiceProcessingInputMuted = muted
             if muted {
-                self?.uplinkStaging.removeAll(keepingCapacity: true)
+                self.resetUplinkResamplerLocked()
             }
         }
     }
@@ -874,8 +878,7 @@ private final class VoiceAudioEngineController {
         queue.async { [weak self] in
             guard let self, abs(self.targetRate - rate) > 1 else { return }
             self.targetRate = rate
-            self.uplinkConverter = nil
-            self.uplinkStaging.removeAll(keepingCapacity: true)
+            self.resetUplinkResamplerLocked()
         }
     }
 
@@ -895,6 +898,13 @@ private final class VoiceAudioEngineController {
         }
     }
 
+    private func resetUplinkResamplerLocked() {
+        resamplePhase = 0
+        prevInSample = 0
+        hasPrevInSample = false
+        uplinkStaging.removeAll(keepingCapacity: true)
+    }
+
     private func startLocked(targetSampleRate: Double) -> Bool {
         stopLocked()
         self.targetRate = targetSampleRate
@@ -902,21 +912,17 @@ private final class VoiceAudioEngineController {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
-            try session.setPreferredSampleRate(targetSampleRate)
             try session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true)
 
             let eng = AVAudioEngine()
             let input = eng.inputNode
             try? input.setVoiceProcessingEnabled(true)
+            input.isVoiceProcessingInputMuted = micMuted
 
-            let hwInFormat = input.outputFormat(forBus: 0)
-            guard hwInFormat.sampleRate > 0, hwInFormat.channelCount > 0 else {
-                stopLocked()
-                return false
-            }
-
-            let outFmt = AVAudioFormat(standardFormatWithSampleRate: hwInFormat.sampleRate, channels: 1)!
+            let hwOutRate = eng.outputNode.outputFormat(forBus: 0).sampleRate
+            let outRate = hwOutRate > 0 ? hwOutRate : (session.sampleRate > 0 ? session.sampleRate : 48_000)
+            let outFmt = AVAudioFormat(standardFormatWithSampleRate: outRate, channels: 1)!
             jitterBuffer.reset(outputSampleRate: outFmt.sampleRate)
 
             let jb = self.jitterBuffer
@@ -939,7 +945,9 @@ private final class VoiceAudioEngineController {
             eng.connect(srcNode, to: eng.mainMixerNode, format: outFmt)
             eng.connect(eng.mainMixerNode, to: eng.outputNode, format: nil)
 
-            input.installTap(onBus: 0, bufferSize: 1024, format: hwInFormat) { [weak self] buffer, _ in
+            eng.prepare()
+
+            input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
                 self?.handleMicBuffer(buffer)
             }
 
@@ -947,7 +955,7 @@ private final class VoiceAudioEngineController {
 
             self.engine = eng
             self.sourceNode = srcNode
-            self.uplinkStaging.removeAll(keepingCapacity: true)
+            self.resetUplinkResamplerLocked()
             return true
         } catch {
             stopLocked()
@@ -960,41 +968,106 @@ private final class VoiceAudioEngineController {
         engine?.stop()
         engine = nil
         sourceNode = nil
-        uplinkConverter = nil
-        uplinkStaging.removeAll(keepingCapacity: true)
+        resetUplinkResamplerLocked()
     }
 
     private func handleMicBuffer(_ buffer: AVAudioPCMBuffer) {
+        let frameCount = Int(buffer.frameLength)
+        let inRate = buffer.format.sampleRate
+        guard frameCount > 0, inRate > 0 else { return }
+
+        // Synchronously extract channel 0 before the OS reuses the AVAudioPCMBuffer.
+        // Handles 1ch/2ch/9ch VoiceProcessingIO formats (Float32 or Int16, interleaved or planar).
+        let chCount = Swift.max(1, Int(buffer.format.channelCount))
+        let isInterleaved = buffer.format.isInterleaved
+        var mono = [Float](repeating: 0, count: frameCount)
+
+        if let floatData = buffer.floatChannelData {
+            let ch0 = floatData[0]
+            if isInterleaved && chCount > 1 {
+                for i in 0..<frameCount {
+                    mono[i] = ch0[i * chCount]
+                }
+            } else {
+                mono.withUnsafeMutableBufferPointer { dst in
+                    dst.baseAddress?.update(from: ch0, count: frameCount)
+                }
+            }
+        } else if let int16Data = buffer.int16ChannelData {
+            let ch0 = int16Data[0]
+            let scale: Float = 1.0 / 32768.0
+            if isInterleaved && chCount > 1 {
+                for i in 0..<frameCount {
+                    mono[i] = Float(ch0[i * chCount]) * scale
+                }
+            } else {
+                for i in 0..<frameCount {
+                    mono[i] = Float(ch0[i]) * scale
+                }
+            }
+        } else {
+            return
+        }
+
         queue.async { [weak self] in
             guard let self, !self.micMuted else { return }
             let rate = self.targetRate
-            guard let targetFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: rate, channels: 1, interleaved: true) else { return }
-            if self.uplinkConverter == nil ||
-                abs((self.uplinkConverter?.inputFormat.sampleRate ?? 0) - buffer.format.sampleRate) > 1 ||
-                abs((self.uplinkConverter?.outputFormat.sampleRate ?? 0) - rate) > 1 {
-                self.uplinkConverter = AVAudioConverter(from: buffer.format, to: targetFmt)
+            let step = inRate / rate
+            guard step > 0 else { return }
+
+            if !self.hasPrevInSample {
+                self.prevInSample = mono[0]
+                self.hasPrevInSample = true
             }
-            guard let converter = self.uplinkConverter else { return }
 
-            let outCap = AVAudioFrameCount(ceil(Double(buffer.frameLength) * (rate / buffer.format.sampleRate)) + 32)
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outCap) else { return }
+            let count = mono.count
+            let halfWin = step > 1.5 ? Int(floor(step * 0.5)) : 0
+            var pos = self.resamplePhase
+            let totalIn = Double(count)
 
-            var consumed = false
-            var convErr: NSError?
-            converter.convert(to: outBuf, error: &convErr) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
+            while pos < totalIn {
+                let val: Float
+                if halfWin > 0 {
+                    let center = Int(pos.rounded(.toNearestOrEven))
+                    var sum: Float = 0
+                    var n = 0
+                    for j in (center - halfWin)...(center + halfWin) {
+                        let s: Float
+                        if j < 0 {
+                            s = self.prevInSample
+                        } else if j < count {
+                            s = mono[j]
+                        } else {
+                            s = mono[count - 1]
+                        }
+                        sum += s
+                        n += 1
+                    }
+                    val = n > 0 ? (sum / Float(n)) : 0
+                } else {
+                    let idx = Int(floor(pos))
+                    let frac = Float(pos - Double(idx))
+                    let s0: Float
+                    let s1: Float
+                    if idx <= 0 {
+                        s0 = self.prevInSample
+                        s1 = mono[0]
+                    } else if idx < count {
+                        s0 = mono[idx - 1]
+                        s1 = mono[idx]
+                    } else {
+                        s0 = mono[count - 1]
+                        s1 = mono[count - 1]
+                    }
+                    val = s0 + (s1 - s0) * frac
                 }
-                consumed = true
-                outStatus.pointee = .haveData
-                return buffer
+                let scaled = Swift.max(-32767.0, Swift.min(32767.0, val * 32767.0))
+                self.uplinkStaging.append(Int16(scaled))
+                pos += step
             }
-            guard convErr == nil, outBuf.frameLength > 0, let ch = outBuf.int16ChannelData?[0] else { return }
 
-            let count = Int(outBuf.frameLength)
-            let bufPtr = UnsafeBufferPointer(start: ch, count: count)
-            self.uplinkStaging.append(contentsOf: bufPtr)
+            self.resamplePhase = pos - totalIn
+            self.prevInSample = mono[count - 1]
 
             // Batch uplink into clean 20ms frames (320 samples @ 16kHz, 160 @ 8kHz)
             let chunkSamples = rate > 12_000 ? 320 : 160

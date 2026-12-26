@@ -49,7 +49,9 @@ static const char *TAG = "remote-voice";
 
 #define MAX_PAYLOAD_LEN       2048
 #define RINGBUF_SIZE          16384
-#define MAX_UPLINK_QUEUE      6400
+#define UPLINK_BUF_SIZE       16384
+#define MAX_UPLINK_QUEUE      4800  // ~150ms @ 16kHz
+#define TRIM_UPLINK_TARGET    2400  // ~75ms @ 16kHz
 
 // Standard IMA/DVI-ADPCM tables (shared identically with iOS VoiceBridgeClient.swift)
 static const int8_t k_adpcm_index_table[16] = {
@@ -181,7 +183,21 @@ static size_t adpcm_decode_block(const uint8_t *in, size_t in_len, int16_t *out,
 }
 
 static RingbufHandle_t s_downlink_rb = NULL;
-static RingbufHandle_t s_uplink_rb   = NULL;
+static uint8_t s_uplink_buf[UPLINK_BUF_SIZE];
+static size_t s_uplink_rd = 0;
+static size_t s_uplink_wr = 0;
+static size_t s_uplink_cnt = 0;
+static bool s_uplink_primed = false;
+static volatile int s_outgoing_budget = 0;
+static portMUX_TYPE s_uplink_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static volatile uint32_t s_stat_dl_in = 0;
+static volatile uint32_t s_stat_udp_tx = 0;
+static volatile uint32_t s_stat_ul_udp_rx = 0;
+static volatile uint32_t s_stat_bt_out_ok = 0;
+static volatile uint32_t s_stat_bt_out_empty = 0;
+static volatile int32_t  s_stat_ul_peak = 0;
+
 static SemaphoreHandle_t s_sock_mutex = NULL;
 static volatile int s_client_sock = -1;
 static bool s_mdns_started = false;
@@ -221,6 +237,25 @@ static bool load_peer_bda_nvs(esp_bd_addr_t out_bda) {
         nvs_close(h);
     }
     return ok;
+}
+
+static void flush_uplink_buf(void) {
+    taskENTER_CRITICAL(&s_uplink_mux);
+    s_uplink_rd = 0;
+    s_uplink_wr = 0;
+    s_uplink_cnt = 0;
+    s_uplink_primed = false;
+    s_outgoing_budget = 0;
+    taskEXIT_CRITICAL(&s_uplink_mux);
+}
+
+static void reset_audio_stats(void) {
+    s_stat_dl_in = 0;
+    s_stat_udp_tx = 0;
+    s_stat_ul_udp_rx = 0;
+    s_stat_bt_out_ok = 0;
+    s_stat_bt_out_empty = 0;
+    s_stat_ul_peak = 0;
 }
 
 static void flush_ringbuffer(RingbufHandle_t rb) {
@@ -292,27 +327,36 @@ static void send_status_frame(void) {
 }
 
 static void push_uplink_pcm(const uint8_t *pcm, size_t len) {
-    if (!s_uplink_rb || len == 0) return;
-    size_t free_sz = xRingbufferGetCurFreeSize(s_uplink_rb);
-    size_t used_sz = (RINGBUF_SIZE > free_sz) ? (RINGBUF_SIZE - free_sz) : 0;
-    if (used_sz > MAX_UPLINK_QUEUE) {
-        // Drop only ~60ms of oldest uplink audio instead of wiping the whole buffer
-        size_t to_drop = 1920;
-        while (to_drop > 0) {
-            size_t dropped = 0;
-            void *old = xRingbufferReceiveUpTo(s_uplink_rb, &dropped, 0, to_drop);
-            if (!old || dropped == 0) break;
-            vRingbufferReturnItem(s_uplink_rb, old);
-            to_drop -= dropped;
+    if (!pcm || len == 0) return;
+    if (len > UPLINK_BUF_SIZE) {
+        pcm += (len - UPLINK_BUF_SIZE);
+        len = UPLINK_BUF_SIZE;
+    }
+    taskENTER_CRITICAL(&s_uplink_mux);
+    if (s_uplink_cnt + len > MAX_UPLINK_QUEUE) {
+        size_t target_keep = (len < TRIM_UPLINK_TARGET) ? (TRIM_UPLINK_TARGET - len) : 0;
+        if (s_uplink_cnt > target_keep) {
+            size_t drop = s_uplink_cnt - target_keep;
+            s_uplink_rd = (s_uplink_rd + drop) % UPLINK_BUF_SIZE;
+            s_uplink_cnt -= drop;
         }
     }
-    xRingbufferSend(s_uplink_rb, pcm, len, 0);
+    size_t first = UPLINK_BUF_SIZE - s_uplink_wr;
+    if (first > len) first = len;
+    memcpy(s_uplink_buf + s_uplink_wr, pcm, first);
+    if (len > first) {
+        memcpy(s_uplink_buf, pcm + first, len - first);
+    }
+    s_uplink_wr = (s_uplink_wr + len) % UPLINK_BUF_SIZE;
+    s_uplink_cnt += len;
+    taskEXIT_CRITICAL(&s_uplink_mux);
 }
 
 // MARK: - Bluetooth HFP Callbacks (exact 1:1 SCO clock lock)
 
 static void bt_hf_incoming_cb(const uint8_t *buf, uint32_t len) {
     if (!buf || len == 0 || !s_downlink_rb) return;
+    s_stat_dl_in++;
     if (xRingbufferSend(s_downlink_rb, buf, len, 0) != pdTRUE) {
         size_t dropped = 0;
         void *old = xRingbufferReceiveUpTo(s_downlink_rb, &dropped, 0, len);
@@ -321,24 +365,48 @@ static void bt_hf_incoming_cb(const uint8_t *buf, uint32_t len) {
         }
         xRingbufferSend(s_downlink_rb, buf, len, 0);
     }
-    // Single 1:1 SCO clock pull per incoming SCO tick
+    // Strict 1:1 SCO clock pull (or 2 to smoothly catch up after a Wi-Fi burst); never flood zeros
+    taskENTER_CRITICAL(&s_uplink_mux);
+    s_outgoing_budget = (s_uplink_cnt > 1600) ? 2 : 1;
+    taskEXIT_CRITICAL(&s_uplink_mux);
     esp_hf_client_outgoing_data_ready();
 }
 
 static uint32_t bt_hf_outgoing_cb(uint8_t *buf, uint32_t len) {
     if (!buf || len == 0) return 0;
-    uint32_t filled = 0;
-    while (filled < len && s_uplink_rb) {
-        size_t chunk_len = 0;
-        void *item = xRingbufferReceiveUpTo(s_uplink_rb, &chunk_len, 0, len - filled);
-        if (!item) break;
-        memcpy(buf + filled, item, chunk_len);
-        vRingbufferReturnItem(s_uplink_rb, item);
-        filled += (uint32_t)chunk_len;
+    size_t prebuf = (s_audio_state == 2) ? 960 : 480; // ~30ms pre-buffer
+
+    taskENTER_CRITICAL(&s_uplink_mux);
+    if (s_outgoing_budget <= 0) {
+        taskEXIT_CRITICAL(&s_uplink_mux);
+        return 0;
     }
-    if (filled < len) {
-        memset(buf + filled, 0, len - filled);
+    if (!s_uplink_primed) {
+        if (s_uplink_cnt >= prebuf) {
+            s_uplink_primed = true;
+        } else {
+            s_stat_bt_out_empty++;
+            taskEXIT_CRITICAL(&s_uplink_mux);
+            return 0;
+        }
     }
+    if (s_uplink_cnt < len) {
+        s_uplink_primed = false;
+        s_stat_bt_out_empty++;
+        taskEXIT_CRITICAL(&s_uplink_mux);
+        return 0;
+    }
+    size_t first = UPLINK_BUF_SIZE - s_uplink_rd;
+    if (first > len) first = len;
+    memcpy(buf, s_uplink_buf + s_uplink_rd, first);
+    if (len > first) {
+        memcpy(buf + first, s_uplink_buf, len - first);
+    }
+    s_uplink_rd = (s_uplink_rd + len) % UPLINK_BUF_SIZE;
+    s_uplink_cnt -= len;
+    s_outgoing_budget--;
+    s_stat_bt_out_ok++;
+    taskEXIT_CRITICAL(&s_uplink_mux);
     return len;
 }
 
@@ -357,6 +425,8 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
                 s_has_peer_bda = true;
                 save_peer_bda_nvs(s_peer_bda);
                 esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+                esp_hf_client_volume_update(ESP_HF_VOLUME_CONTROL_TARGET_MIC, 15);
+                esp_hf_client_volume_update(ESP_HF_VOLUME_CONTROL_TARGET_SPK, 15);
                 s_status_dirty = true;
                 ESP_LOGI(TAG, "BT HFP connected");
             } else if (param->conn_stat.state == ESP_HF_CLIENT_CONNECTION_STATE_DISCONNECTED) {
@@ -366,7 +436,7 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
                 s_call_setup = 0;
                 s_caller_number[0] = '\0';
                 flush_ringbuffer(s_downlink_rb);
-                flush_ringbuffer(s_uplink_rb);
+                flush_uplink_buf();
                 s_enc_state.predictor = 0;
                 s_enc_state.step_index = 0;
                 esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
@@ -378,13 +448,19 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
         case ESP_HF_CLIENT_AUDIO_STATE_EVT:
             if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC) {
                 s_audio_state = 2;
+                reset_audio_stats();
+                esp_hf_client_volume_update(ESP_HF_VOLUME_CONTROL_TARGET_MIC, 15);
+                esp_hf_client_volume_update(ESP_HF_VOLUME_CONTROL_TARGET_SPK, 15);
             } else if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED) {
                 s_audio_state = 1;
+                reset_audio_stats();
+                esp_hf_client_volume_update(ESP_HF_VOLUME_CONTROL_TARGET_MIC, 15);
+                esp_hf_client_volume_update(ESP_HF_VOLUME_CONTROL_TARGET_SPK, 15);
             } else {
                 s_audio_state = 0;
             }
             flush_ringbuffer(s_downlink_rb);
-            flush_ringbuffer(s_uplink_rb);
+            flush_uplink_buf();
             s_enc_state.predictor = 0;
             s_enc_state.step_index = 0;
             s_status_dirty = true;
@@ -563,6 +639,15 @@ static void udp_rx_task(void *arg) {
         if (type == FRAME_TYPE_UPLINK && n > 10) {
             size_t samples = adpcm_decode_block(rx_pkt + 6, (size_t)(n - 6), decoded_pcm, 512);
             if (samples > 0) {
+                s_stat_ul_udp_rx++;
+                int32_t peak = 0;
+                for (size_t i = 0; i < samples; i++) {
+                    int32_t a = abs((int)decoded_pcm[i]);
+                    if (a > peak) peak = a;
+                }
+                if (peak > s_stat_ul_peak) {
+                    s_stat_ul_peak = peak;
+                }
                 push_uplink_pcm((const uint8_t *)decoded_pcm, samples * 2);
             }
         }
@@ -613,6 +698,7 @@ static void udp_tx_task(void *arg) {
                 }
                 if (can_send) {
                     sendto(sock, udp_pkt, 6 + enc_len, 0, (struct sockaddr *)&peer, sizeof(peer));
+                    s_stat_udp_tx++;
                 }
 
                 size_t rem = batch_len - target_bytes;
@@ -632,12 +718,30 @@ static void udp_tx_task(void *arg) {
 
 static void tcp_status_task(void *arg) {
     TickType_t last_status_tick = 0;
+    TickType_t last_audio_log_tick = 0;
     while (1) {
         TickType_t now = xTaskGetTickCount();
         if (s_client_sock >= 0 && (s_status_dirty || (now - last_status_tick) >= pdMS_TO_TICKS(2000))) {
             s_status_dirty = false;
             last_status_tick = now;
             send_status_frame();
+        }
+        if (s_audio_state > 0 && (now - last_audio_log_tick) >= pdMS_TO_TICKS(2000)) {
+            last_audio_log_tick = now;
+            size_t ul_q = 0;
+            taskENTER_CRITICAL(&s_uplink_mux);
+            ul_q = s_uplink_cnt;
+            taskEXIT_CRITICAL(&s_uplink_mux);
+            int32_t peak = s_stat_ul_peak;
+            s_stat_ul_peak = 0;
+            ESP_LOGI(TAG, "AUDIO dl_in=%lu udp_tx=%lu | ul_rx=%lu ul_peak=%ld bt_out=%lu bt_empty=%lu ul_q=%u",
+                     (unsigned long)s_stat_dl_in,
+                     (unsigned long)s_stat_udp_tx,
+                     (unsigned long)s_stat_ul_udp_rx,
+                     (long)peak,
+                     (unsigned long)s_stat_bt_out_ok,
+                     (unsigned long)s_stat_bt_out_empty,
+                     (unsigned)ul_q);
         }
         vTaskDelay(pdMS_TO_TICKS(40));
     }
@@ -797,7 +901,6 @@ void app_main(void) {
     }
 
     s_downlink_rb = xRingbufferCreate(RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
-    s_uplink_rb   = xRingbufferCreate(RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
     s_sock_mutex  = xSemaphoreCreateMutex();
     s_udp_mutex   = xSemaphoreCreateMutex();
 

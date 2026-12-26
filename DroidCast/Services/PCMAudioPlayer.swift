@@ -21,14 +21,17 @@ final class PCMAudioPlayer {
     }
 
     func setSuspended(_ isSuspended: Bool) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.suspended = isSuspended
-            if isSuspended {
+        if isSuspended {
+            queue.sync {
+                self.suspended = true
                 self.playerNode.stop()
                 self.engine.stop()
                 self.pendingBuffers = 0
                 self.isStarted = false
+            }
+        } else {
+            queue.async { [weak self] in
+                self?.suspended = false
             }
         }
     }
