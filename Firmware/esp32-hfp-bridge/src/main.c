@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -11,17 +12,27 @@
 
 #include "nvs.h"
 #include "nvs_flash.h"
-#include "driver/uart.h"
+#include "esp_log.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_wifi.h"
+#include "esp_coexist.h"
+#include "mdns.h"
+
+#include "lwip/sockets.h"
+#include "lwip/netdb.h"
 
 #include "esp_bt.h"
 #include "esp_bt_main.h"
-#include "esp_bt_device.h"
 #include "esp_gap_bt_api.h"
 #include "esp_hf_client_api.h"
 
+#include "wifi_secrets.h"
+
+static const char *TAG = "remote-voice";
+
 #define BT_DEVICE_NAME        "remote-voice"
-#define UART_PORT             UART_NUM_0
-#define UART_BAUD             921600
+#define TCP_PORT              27189
 #define FRAME_MAGIC_0         0xAA
 #define FRAME_MAGIC_1         0x55
 #define FRAME_TYPE_DOWNLINK   0x01
@@ -40,7 +51,9 @@
 
 static RingbufHandle_t s_downlink_rb = NULL;
 static RingbufHandle_t s_uplink_rb   = NULL;
-static SemaphoreHandle_t s_uart_tx_mutex = NULL;
+static SemaphoreHandle_t s_sock_mutex = NULL;
+static volatile int s_client_sock = -1;
+static bool s_mdns_started = false;
 
 static volatile bool s_bt_connected = false;
 static volatile uint8_t s_audio_state = 0; // 0=none, 1=8kHz CVSD, 2=16kHz mSBC
@@ -82,28 +95,45 @@ static void flush_ringbuffer(RingbufHandle_t rb) {
     }
 }
 
-static void uart_send_frame(uint8_t type, uint8_t flags, const uint8_t *payload, uint16_t len) {
+static int send_all(int sock, const uint8_t *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int r = send(sock, data + sent, len - sent, 0);
+        if (r <= 0) {
+            return -1;
+        }
+        sent += (size_t)r;
+    }
+    return 0;
+}
+
+static void tcp_send_frame(uint8_t type, uint8_t flags, const uint8_t *payload, uint16_t len) {
     if (len > MAX_PAYLOAD_LEN) return;
-    uint8_t header[6] = {
-        FRAME_MAGIC_0,
-        FRAME_MAGIC_1,
-        type,
-        flags,
-        (uint8_t)(len & 0xFF),
-        (uint8_t)((len >> 8) & 0xFF)
-    };
-    uint8_t csum = type ^ flags ^ header[4] ^ header[5];
+
+    static uint8_t pkt[7 + MAX_PAYLOAD_LEN];
+    pkt[0] = FRAME_MAGIC_0;
+    pkt[1] = FRAME_MAGIC_1;
+    pkt[2] = type;
+    pkt[3] = flags;
+    pkt[4] = (uint8_t)(len & 0xFF);
+    pkt[5] = (uint8_t)((len >> 8) & 0xFF);
+
+    uint8_t csum = type ^ flags ^ pkt[4] ^ pkt[5];
     for (uint16_t i = 0; i < len; i++) {
+        pkt[6 + i] = payload[i];
         csum ^= payload[i];
     }
+    pkt[6 + len] = csum;
 
-    if (xSemaphoreTake(s_uart_tx_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        uart_write_bytes(UART_PORT, (const char *)header, sizeof(header));
-        if (len > 0 && payload != NULL) {
-            uart_write_bytes(UART_PORT, (const char *)payload, len);
+    if (xSemaphoreTake(s_sock_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        int sock = s_client_sock;
+        if (sock >= 0) {
+            if (send_all(sock, pkt, (size_t)(7 + len)) < 0) {
+                close(sock);
+                s_client_sock = -1;
+            }
         }
-        uart_write_bytes(UART_PORT, (const char *)&csum, 1);
-        xSemaphoreGive(s_uart_tx_mutex);
+        xSemaphoreGive(s_sock_mutex);
     }
 }
 
@@ -120,14 +150,15 @@ static void send_status_frame(void) {
     );
     if (n > 0) {
         if (n >= (int)sizeof(json)) n = (int)sizeof(json) - 1;
-        uart_send_frame(FRAME_TYPE_STATUS, 0, (const uint8_t *)json, (uint16_t)n);
+        tcp_send_frame(FRAME_TYPE_STATUS, 0, (const uint8_t *)json, (uint16_t)n);
     }
 }
+
+// MARK: - Bluetooth HFP Callbacks
 
 static void bt_hf_incoming_cb(const uint8_t *buf, uint32_t len) {
     if (!buf || len == 0 || !s_downlink_rb) return;
     if (xRingbufferSend(s_downlink_rb, buf, len, 0) != pdTRUE) {
-        // Drop oldest chunk to keep real-time audio flowing
         size_t dropped = 0;
         void *old = xRingbufferReceiveUpTo(s_downlink_rb, &dropped, 0, len);
         if (old) {
@@ -156,14 +187,8 @@ static uint32_t bt_hf_outgoing_cb(uint8_t *buf, uint32_t len) {
 }
 
 static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
-    switch (event) {
-        case ESP_BT_GAP_AUTH_CMPL_EVT:
-            break;
-        case ESP_BT_GAP_CFM_REQ_EVT:
-            esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
-            break;
-        default:
-            break;
+    if (event == ESP_BT_GAP_CFM_REQ_EVT) {
+        esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
     }
 }
 
@@ -177,6 +202,7 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
                 save_peer_bda_nvs(s_peer_bda);
                 esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
                 s_status_dirty = true;
+                ESP_LOGI(TAG, "BT HFP connected");
             } else if (param->conn_stat.state == ESP_HF_CLIENT_CONNECTION_STATE_DISCONNECTED) {
                 s_bt_connected = false;
                 s_audio_state = 0;
@@ -187,6 +213,7 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
                 flush_ringbuffer(s_uplink_rb);
                 esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
                 s_status_dirty = true;
+                ESP_LOGI(TAG, "BT HFP disconnected");
             }
             break;
 
@@ -201,6 +228,7 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
             flush_ringbuffer(s_downlink_rb);
             flush_ringbuffer(s_uplink_rb);
             s_status_dirty = true;
+            ESP_LOGI(TAG, "BT audio state=%u", (unsigned)s_audio_state);
             break;
 
         case ESP_HF_CLIENT_CIND_CALL_EVT:
@@ -268,25 +296,77 @@ static void handle_command(const uint8_t *payload, uint16_t len) {
     }
 }
 
-static void uart_tx_task(void *arg) {
+// MARK: - Wi-Fi + mDNS
+
+static void start_mdns_once(void) {
+    if (s_mdns_started) return;
+    if (mdns_init() == ESP_OK) {
+        mdns_hostname_set("remote-voice");
+        mdns_instance_name_set("remote-voice");
+        mdns_service_add("remote-voice", "_droidcast-voice", "_tcp", TCP_PORT, NULL, 0);
+        s_mdns_started = true;
+        ESP_LOGI(TAG, "mDNS started: _droidcast-voice._tcp port %d", TCP_PORT);
+    }
+}
+
+static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *ev = (wifi_event_sta_disconnected_t *)event_data;
+        ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%d), reconnecting...", ev ? ev->reason : -1);
+        esp_wifi_connect();
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *ev = (ip_event_got_ip_t *)event_data;
+        ESP_LOGI(TAG, "GOT_IP: " IPSTR, IP2STR(&ev->ip_info.ip));
+        start_mdns_once();
+    }
+}
+
+static void init_wifi(void) {
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
+
+    wifi_config_t wifi_config = {0};
+    strncpy((char *)wifi_config.sta.ssid, WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
+    strncpy((char *)wifi_config.sta.password, WIFI_PASS, sizeof(wifi_config.sta.password) - 1);
+    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA_WPA2_PSK;
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));
+    esp_coex_preference_set(ESP_COEX_PREFER_BT);
+}
+
+// MARK: - TCP Server & Framing
+
+static void tcp_tx_task(void *arg) {
     TickType_t last_status_tick = 0;
     while (1) {
         bool sent_audio = false;
-        if (s_downlink_rb) {
+        if (s_downlink_rb && s_client_sock >= 0) {
             size_t len = 0;
             void *item = xRingbufferReceiveUpTo(s_downlink_rb, &len, pdMS_TO_TICKS(10), 480);
             if (item) {
                 uint8_t flags = (s_audio_state == 2) ? 0x01 : 0x00;
-                uart_send_frame(FRAME_TYPE_DOWNLINK, flags, (const uint8_t *)item, (uint16_t)len);
+                tcp_send_frame(FRAME_TYPE_DOWNLINK, flags, (const uint8_t *)item, (uint16_t)len);
                 vRingbufferReturnItem(s_downlink_rb, item);
                 sent_audio = true;
             }
         } else {
-            vTaskDelay(pdMS_TO_TICKS(10));
+            vTaskDelay(pdMS_TO_TICKS(20));
         }
 
         TickType_t now = xTaskGetTickCount();
-        if (s_status_dirty || (now - last_status_tick) >= pdMS_TO_TICKS(2000)) {
+        if (s_client_sock >= 0 && (s_status_dirty || (now - last_status_tick) >= pdMS_TO_TICKS(2000))) {
             s_status_dirty = false;
             last_status_tick = now;
             send_status_frame();
@@ -297,7 +377,7 @@ static void uart_tx_task(void *arg) {
     }
 }
 
-static void uart_rx_task(void *arg) {
+static void tcp_server_task(void *arg) {
     enum {
         ST_MAGIC_0,
         ST_MAGIC_1,
@@ -307,80 +387,147 @@ static void uart_rx_task(void *arg) {
         ST_LEN_HI,
         ST_PAYLOAD,
         ST_CSUM
-    } st = ST_MAGIC_0;
+    };
 
-    uint8_t f_type = 0, f_flags = 0, f_csum = 0;
-    (void)f_flags;
-    uint16_t f_len = 0, f_idx = 0;
+    int listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    if (listen_sock < 0) {
+        ESP_LOGE(TAG, "socket() failed: errno=%d", errno);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    int opt = 1;
+    setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(TCP_PORT);
+
+    if (bind(listen_sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        ESP_LOGE(TAG, "bind() failed: errno=%d", errno);
+        close(listen_sock);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    if (listen(listen_sock, 2) != 0) {
+        ESP_LOGE(TAG, "listen() failed: errno=%d", errno);
+        close(listen_sock);
+        vTaskDelete(NULL);
+        return;
+    }
+    ESP_LOGI(TAG, "TCP server listening on port %d", TCP_PORT);
+
     static uint8_t f_payload[MAX_PAYLOAD_LEN];
-    uint8_t rx_buf[512];
+    uint8_t rx_buf[1024];
 
     while (1) {
-        int n = uart_read_bytes(UART_PORT, rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(20));
-        for (int i = 0; i < n; i++) {
-            uint8_t b = rx_buf[i];
-            switch (st) {
-                case ST_MAGIC_0:
-                    if (b == FRAME_MAGIC_0) st = ST_MAGIC_1;
-                    break;
-                case ST_MAGIC_1:
-                    if (b == FRAME_MAGIC_1) st = ST_TYPE;
-                    else if (b != FRAME_MAGIC_0) st = ST_MAGIC_0;
-                    break;
-                case ST_TYPE:
-                    f_type = b;
-                    f_csum = b;
-                    st = ST_FLAGS;
-                    break;
-                case ST_FLAGS:
-                    f_flags = b;
-                    f_csum ^= b;
-                    st = ST_LEN_LO;
-                    break;
-                case ST_LEN_LO:
-                    f_len = b;
-                    f_csum ^= b;
-                    st = ST_LEN_HI;
-                    break;
-                case ST_LEN_HI:
-                    f_len |= ((uint16_t)b << 8);
-                    f_csum ^= b;
-                    if (f_len > MAX_PAYLOAD_LEN) {
-                        st = ST_MAGIC_0;
-                    } else if (f_len == 0) {
-                        st = ST_CSUM;
-                    } else {
-                        f_idx = 0;
-                        st = ST_PAYLOAD;
-                    }
-                    break;
-                case ST_PAYLOAD:
-                    f_payload[f_idx++] = b;
-                    f_csum ^= b;
-                    if (f_idx >= f_len) {
-                        st = ST_CSUM;
-                    }
-                    break;
-                case ST_CSUM:
-                    if (b == f_csum) {
-                        if (f_type == FRAME_TYPE_UPLINK && f_len > 0 && s_uplink_rb) {
-                            size_t free_sz = xRingbufferGetCurFreeSize(s_uplink_rb);
-                            size_t used_sz = (RINGBUF_SIZE > free_sz) ? (RINGBUF_SIZE - free_sz) : 0;
-                            if (used_sz > MAX_UPLINK_QUEUE) {
-                                flush_ringbuffer(s_uplink_rb);
-                            }
-                            xRingbufferSend(s_uplink_rb, f_payload, f_len, 0);
-                            if (s_audio_state > 0) {
-                                esp_hf_client_outgoing_data_ready();
-                            }
-                        } else if (f_type == FRAME_TYPE_COMMAND) {
-                            handle_command(f_payload, f_len);
+        struct sockaddr_in client_addr;
+        socklen_t socklen = sizeof(client_addr);
+        int client = accept(listen_sock, (struct sockaddr *)&client_addr, &socklen);
+        if (client < 0) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        int nodelay = 1;
+        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+        if (xSemaphoreTake(s_sock_mutex, portMAX_DELAY) == pdTRUE) {
+            if (s_client_sock >= 0) {
+                close(s_client_sock);
+            }
+            s_client_sock = client;
+            s_status_dirty = true;
+            xSemaphoreGive(s_sock_mutex);
+        }
+        ESP_LOGI(TAG, "iPhone client connected");
+
+        int st = ST_MAGIC_0;
+        uint8_t f_type = 0, f_flags = 0, f_csum = 0;
+        uint16_t f_len = 0, f_idx = 0;
+        (void)f_flags;
+
+        while (1) {
+            int n = recv(client, rx_buf, sizeof(rx_buf), 0);
+            if (n <= 0) {
+                break;
+            }
+            for (int i = 0; i < n; i++) {
+                uint8_t b = rx_buf[i];
+                switch (st) {
+                    case ST_MAGIC_0:
+                        if (b == FRAME_MAGIC_0) st = ST_MAGIC_1;
+                        break;
+                    case ST_MAGIC_1:
+                        if (b == FRAME_MAGIC_1) st = ST_TYPE;
+                        else if (b != FRAME_MAGIC_0) st = ST_MAGIC_0;
+                        break;
+                    case ST_TYPE:
+                        f_type = b;
+                        f_csum = b;
+                        st = ST_FLAGS;
+                        break;
+                    case ST_FLAGS:
+                        f_flags = b;
+                        f_csum ^= b;
+                        st = ST_LEN_LO;
+                        break;
+                    case ST_LEN_LO:
+                        f_len = b;
+                        f_csum ^= b;
+                        st = ST_LEN_HI;
+                        break;
+                    case ST_LEN_HI:
+                        f_len |= ((uint16_t)b << 8);
+                        f_csum ^= b;
+                        if (f_len > MAX_PAYLOAD_LEN) {
+                            st = ST_MAGIC_0;
+                        } else if (f_len == 0) {
+                            st = ST_CSUM;
+                        } else {
+                            f_idx = 0;
+                            st = ST_PAYLOAD;
                         }
-                    }
-                    st = ST_MAGIC_0;
-                    break;
+                        break;
+                    case ST_PAYLOAD:
+                        f_payload[f_idx++] = b;
+                        f_csum ^= b;
+                        if (f_idx >= f_len) {
+                            st = ST_CSUM;
+                        }
+                        break;
+                    case ST_CSUM:
+                        if (b == f_csum) {
+                            if (f_type == FRAME_TYPE_UPLINK && f_len > 0 && s_uplink_rb) {
+                                size_t free_sz = xRingbufferGetCurFreeSize(s_uplink_rb);
+                                size_t used_sz = (RINGBUF_SIZE > free_sz) ? (RINGBUF_SIZE - free_sz) : 0;
+                                if (used_sz > MAX_UPLINK_QUEUE) {
+                                    flush_ringbuffer(s_uplink_rb);
+                                }
+                                xRingbufferSend(s_uplink_rb, f_payload, f_len, 0);
+                                if (s_audio_state > 0) {
+                                    esp_hf_client_outgoing_data_ready();
+                                }
+                            } else if (f_type == FRAME_TYPE_COMMAND) {
+                                handle_command(f_payload, f_len);
+                            }
+                        }
+                        st = ST_MAGIC_0;
+                        break;
+                }
             }
         }
+
+        if (xSemaphoreTake(s_sock_mutex, portMAX_DELAY) == pdTRUE) {
+            if (s_client_sock == client) {
+                close(client);
+                s_client_sock = -1;
+            }
+            xSemaphoreGive(s_sock_mutex);
+        }
+        ESP_LOGI(TAG, "iPhone client disconnected");
     }
 }
 
@@ -391,20 +538,11 @@ void app_main(void) {
         nvs_flash_init();
     }
 
-    uart_config_t uart_cfg = {
-        .baud_rate = UART_BAUD,
-        .data_bits = UART_DATA_8_BITS,
-        .parity = UART_PARITY_DISABLE,
-        .stop_bits = UART_STOP_BITS_1,
-        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
-        .source_clk = UART_SCLK_DEFAULT,
-    };
-    uart_driver_install(UART_PORT, 8192, 8192, 0, NULL, 0);
-    uart_param_config(UART_PORT, &uart_cfg);
-
     s_downlink_rb = xRingbufferCreate(RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
     s_uplink_rb   = xRingbufferCreate(RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
-    s_uart_tx_mutex = xSemaphoreCreateMutex();
+    s_sock_mutex  = xSemaphoreCreateMutex();
+
+    init_wifi();
 
     esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
     esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
@@ -434,8 +572,8 @@ void app_main(void) {
 
     esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
 
-    xTaskCreate(uart_tx_task, "uart_tx", 4096, NULL, 10, NULL);
-    xTaskCreate(uart_rx_task, "uart_rx", 4096, NULL, 10, NULL);
+    xTaskCreate(tcp_tx_task, "tcp_tx", 4096, NULL, 10, NULL);
+    xTaskCreate(tcp_server_task, "tcp_srv", 6144, NULL, 10, NULL);
 
     if (load_peer_bda_nvs(s_peer_bda)) {
         s_has_peer_bda = true;

@@ -13,5 +13,6 @@ Packages/DroidCastCore/.swiftpm/
 Firmware/esp32-hfp-bridge/.pio/
 Firmware/esp32-hfp-bridge/sdkconfig.esp32dev
 Firmware/esp32-hfp-bridge/sdkconfig.esp32dev.old
+Firmware/esp32-hfp-bridge/src/wifi_secrets.h
 Tools/VoiceBridge/.venv/
 Tools/VoiceBridge/__pycache__/
