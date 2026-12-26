@@ -29,9 +29,12 @@
 		<string>_adb._tcp</string>
 		<string>_adb-tls-connect._tcp</string>
 		<string>_adb-tls-pairing._tcp</string>
+		<string>_droidcast-voice._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>DroidCast needs local network access to discover and control Android devices over Wi-Fi ADB.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>remote 需要使用麦克风，通过 ESP32 蓝牙桥接进行双向通话。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

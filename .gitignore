@@ -10,3 +10,8 @@ Packages/DroidCastCore/.swiftpm/
 *.ipa
 *.dSYM.zip
 *.dSYM
+Firmware/esp32-hfp-bridge/.pio/
+Firmware/esp32-hfp-bridge/sdkconfig.esp32dev
+Firmware/esp32-hfp-bridge/sdkconfig.esp32dev.old
+Tools/VoiceBridge/.venv/
+Tools/VoiceBridge/__pycache__/

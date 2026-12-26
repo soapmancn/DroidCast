@@ -47,6 +47,7 @@ final class RemoteControlViewModel: ObservableObject {
     @Published private(set) var isTLSPortError = false
 
     let playerView = H264PlayerUIView()
+    let voiceBridge = VoiceBridgeClient()
 
     private var connection: ADBConnection?
     private var session: ScrcpySession?
@@ -75,6 +76,15 @@ final class RemoteControlViewModel: ObservableObject {
         playerView.onFPSUpdated = { [weak self] fps in
             self?.currentFPS = fps
         }
+        voiceBridge.onVoiceAudioActiveChanged = { [weak self] active in
+            guard let self else { return }
+            if active {
+                self.audioPlayer.stop()
+            } else if self.lastEnableAudio {
+                self.audioPlayer.setMuted(self.isMuted)
+                self.audioPlayer.start()
+            }
+        }
     }
 
     func connect(
@@ -87,6 +97,7 @@ final class RemoteControlViewModel: ObservableObject {
         allowAutoRetry: Bool = true
     ) {
         disconnect()
+        voiceBridge.start()
         lastDevice = device
         lastMaxSize = maxSize
         lastBitRate = bitRate
@@ -284,6 +295,7 @@ final class RemoteControlViewModel: ObservableObject {
         controlSenderTask?.cancel()
         controlSenderTask = nil
         audioPlayer.stop()
+        voiceBridge.stop()
         currentFPS = 0
 
         let currentSession = session
