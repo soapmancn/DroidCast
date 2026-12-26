@@ -25,7 +25,7 @@ final class VoiceBridgeClient: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var isRunning = false
     private var resolvedEndpoint: (host: String, port: UInt16)?
-    private var rxBuffer = Data()
+    private var rxBuffer: [UInt8] = []
     private var userSuppressedAudio = false
 
     private let audioController = VoiceAudioEngineController()
@@ -223,7 +223,7 @@ final class VoiceBridgeClient: ObservableObject {
             Task { @MainActor in
                 guard let self, self.connection === conn else { return }
                 if let data, !data.isEmpty {
-                    self.rxBuffer.append(data)
+                    self.rxBuffer.append(contentsOf: data)
                     self.processBuffer()
                 }
                 if isComplete || error != nil {
@@ -242,7 +242,7 @@ final class VoiceBridgeClient: ObservableObject {
         while rxBuffer.count >= 7 {
             guard let magicIdx = findMagic(in: rxBuffer) else {
                 if rxBuffer.last == 0xAA {
-                    rxBuffer = Data([0xAA])
+                    rxBuffer = [0xAA]
                 } else {
                     rxBuffer.removeAll(keepingCapacity: true)
                 }
@@ -253,10 +253,9 @@ final class VoiceBridgeClient: ObservableObject {
             }
             guard rxBuffer.count >= 7 else { return }
 
-            let bytes = [UInt8](rxBuffer.prefix(7))
-            let fType = bytes[2]
-            let fFlags = bytes[3]
-            let fLen = Int(bytes[4]) | (Int(bytes[5]) << 8)
+            let fType = rxBuffer[2]
+            let fFlags = rxBuffer[3]
+            let fLen = Int(rxBuffer[4]) | (Int(rxBuffer[5]) << 8)
             if fLen > 2048 {
                 rxBuffer.removeFirst(2)
                 continue
@@ -264,29 +263,22 @@ final class VoiceBridgeClient: ObservableObject {
             let totalLen = 7 + fLen
             guard rxBuffer.count >= totalLen else { return }
 
-            let payload = rxBuffer.subdata(in: 6..<(6 + fLen))
+            let payloadBytes = rxBuffer[6..<(6 + fLen)]
             let csum = rxBuffer[6 + fLen]
+            let expected = fType ^ fFlags ^ rxBuffer[4] ^ rxBuffer[5] ^ payloadBytes.reduce(0, ^)
             rxBuffer.removeFirst(totalLen)
 
-            var expected = fType ^ fFlags ^ bytes[4] ^ bytes[5]
-            for b in payload {
-                expected ^= b
-            }
             guard csum == expected else { continue }
 
-            handleFrame(type: fType, flags: fFlags, payload: payload)
+            handleFrame(type: fType, flags: fFlags, payload: Data(payloadBytes))
         }
     }
 
-    private func findMagic(in data: Data) -> Int? {
-        let count = data.count
+    private func findMagic(in bytes: [UInt8]) -> Int? {
+        let count = bytes.count
         guard count >= 2 else { return nil }
-        for i in 0..<(count - 1) {
-            let idx = data.index(data.startIndex, offsetBy: i)
-            let next = data.index(after: idx)
-            if data[idx] == 0xAA && data[next] == 0x55 {
-                return i
-            }
+        for i in 0..<(count - 1) where bytes[i] == 0xAA && bytes[i + 1] == 0x55 {
+            return i
         }
         return nil
     }
@@ -506,7 +498,11 @@ private final class VoiceAudioEngineController {
             eng.attach(player)
 
             let hwInFormat = input.outputFormat(forBus: 0)
-            let outFmt = AVAudioFormat(standardFormatWithSampleRate: hwInFormat.sampleRate > 0 ? hwInFormat.sampleRate : 48_000, channels: 1)!
+            guard hwInFormat.sampleRate > 0, hwInFormat.channelCount > 0 else {
+                stopLocked()
+                return false
+            }
+            let outFmt = AVAudioFormat(standardFormatWithSampleRate: hwInFormat.sampleRate, channels: 1)!
             eng.connect(player, to: eng.mainMixerNode, format: outFmt)
 
             input.installTap(onBus: 0, bufferSize: 1024, format: hwInFormat) { [weak self] buffer, _ in
