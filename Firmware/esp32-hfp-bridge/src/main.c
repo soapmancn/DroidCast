@@ -47,7 +47,7 @@ static const char *TAG = "remote-voice";
 
 #define MAX_PAYLOAD_LEN       2048
 #define RINGBUF_SIZE          16384
-#define MAX_UPLINK_QUEUE      4800
+#define MAX_UPLINK_QUEUE      6400
 
 static RingbufHandle_t s_downlink_rb = NULL;
 static RingbufHandle_t s_uplink_rb   = NULL;
@@ -343,25 +343,54 @@ static void init_wifi(void) {
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));
-    esp_coex_preference_set(ESP_COEX_PREFER_BT);
+    esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
 }
 
 // MARK: - TCP Server & Framing
 
 static void tcp_tx_task(void *arg) {
     TickType_t last_status_tick = 0;
+    TickType_t batch_start_tick = 0;
+    static uint8_t batch[960];
+    size_t batch_len = 0;
+
     while (1) {
-        bool sent_audio = false;
         if (s_downlink_rb && s_client_sock >= 0) {
-            size_t len = 0;
-            void *item = xRingbufferReceiveUpTo(s_downlink_rb, &len, pdMS_TO_TICKS(10), 480);
-            if (item) {
-                uint8_t flags = (s_audio_state == 2) ? 0x01 : 0x00;
-                tcp_send_frame(FRAME_TYPE_DOWNLINK, flags, (const uint8_t *)item, (uint16_t)len);
-                vRingbufferReturnItem(s_downlink_rb, item);
-                sent_audio = true;
+            size_t target_bytes = (s_audio_state == 2) ? 960 : 480; // ~30ms @ 16kHz / 8kHz
+            size_t want = (batch_len < target_bytes) ? (target_bytes - batch_len) : 0;
+            if (want > 0) {
+                size_t got = 0;
+                void *item = xRingbufferReceiveUpTo(s_downlink_rb, &got, pdMS_TO_TICKS(10), want);
+                if (item && got > 0) {
+                    if (batch_len == 0) {
+                        batch_start_tick = xTaskGetTickCount();
+                    }
+                    memcpy(batch + batch_len, item, got);
+                    batch_len += got;
+                    vRingbufferReturnItem(s_downlink_rb, item);
+                }
+            }
+
+            TickType_t now = xTaskGetTickCount();
+            bool ready_full = (batch_len >= target_bytes);
+            bool ready_timeout = (batch_len >= 2) && ((now - batch_start_tick) >= pdMS_TO_TICKS(25));
+            if (ready_full || ready_timeout) {
+                size_t send_len = batch_len & ~((size_t)1); // keep Int16 sample alignment
+                if (send_len > 0) {
+                    uint8_t flags = (s_audio_state == 2) ? 0x01 : 0x00;
+                    tcp_send_frame(FRAME_TYPE_DOWNLINK, flags, batch, (uint16_t)send_len);
+                    size_t rem = batch_len - send_len;
+                    if (rem > 0) {
+                        batch[0] = batch[send_len];
+                    }
+                    batch_len = rem;
+                    if (batch_len > 0) {
+                        batch_start_tick = now;
+                    }
+                }
             }
         } else {
+            batch_len = 0;
             vTaskDelay(pdMS_TO_TICKS(20));
         }
 
@@ -370,9 +399,6 @@ static void tcp_tx_task(void *arg) {
             s_status_dirty = false;
             last_status_tick = now;
             send_status_frame();
-        }
-        if (!sent_audio) {
-            taskYIELD();
         }
     }
 }
@@ -504,7 +530,15 @@ static void tcp_server_task(void *arg) {
                                 size_t free_sz = xRingbufferGetCurFreeSize(s_uplink_rb);
                                 size_t used_sz = (RINGBUF_SIZE > free_sz) ? (RINGBUF_SIZE - free_sz) : 0;
                                 if (used_sz > MAX_UPLINK_QUEUE) {
-                                    flush_ringbuffer(s_uplink_rb);
+                                    // Drop only ~60ms of oldest uplink audio instead of wiping the whole buffer
+                                    size_t to_drop = 1920;
+                                    while (to_drop > 0) {
+                                        size_t dropped = 0;
+                                        void *old = xRingbufferReceiveUpTo(s_uplink_rb, &dropped, 0, to_drop);
+                                        if (!old || dropped == 0) break;
+                                        vRingbufferReturnItem(s_uplink_rb, old);
+                                        to_drop -= dropped;
+                                    }
                                 }
                                 xRingbufferSend(s_uplink_rb, f_payload, f_len, 0);
                                 if (s_audio_state > 0) {

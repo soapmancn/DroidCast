@@ -391,25 +391,179 @@ final class VoiceBridgeClient: ObservableObject {
     }
 }
 
+/// Lock-protected continuous Float ring buffer with linear resampling across packet boundaries.
+/// Eliminates per-packet AVAudioConverter edge clicks and absorbs Wi-Fi/BT jitter smoothly.
+private final class DownlinkJitterBuffer {
+    private var lock = os_unfair_lock_s()
+    private var ring: [Float]
+    private var readIdx = 0
+    private var writeIdx = 0
+    private var count = 0
+
+    private var outRate: Double = 48_000
+    private var isPrimed = false
+    private var lastSample: Float = 0
+    private var resamplePhase: Double = 0
+    private var prevInSample: Float = 0
+    private var hasPrevInSample = false
+
+    private var startThreshold: Int { Int(outRate * 0.08) }     // ~80ms pre-buffer
+    private var reprimeThreshold: Int { Int(outRate * 0.06) }   // ~60ms after underrun
+    private var maxCapacityFrames: Int { Int(outRate * 0.22) }  // ~220ms cap
+    private var trimTargetFrames: Int { Int(outRate * 0.10) }   // trim oldest down to ~100ms
+
+    init(capacity: Int = 20_480) {
+        self.ring = [Float](repeating: 0, count: capacity)
+    }
+
+    func reset(outputSampleRate: Double) {
+        os_unfair_lock_lock(&lock)
+        outRate = max(8_000, outputSampleRate)
+        readIdx = 0
+        writeIdx = 0
+        count = 0
+        isPrimed = false
+        lastSample = 0
+        resamplePhase = 0
+        prevInSample = 0
+        hasPrevInSample = false
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func pushPCM16LE(_ data: Data, inputSampleRate: Double) {
+        let sampleCount = data.count / 2
+        guard sampleCount > 0, inputSampleRate > 0 else { return }
+
+        var samples = [Float](repeating: 0, count: sampleCount)
+        data.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: Int16.self)
+            let scale: Float = 1.0 / 32768.0
+            for i in 0..<sampleCount {
+                samples[i] = Float(Int16(littleEndian: ptr[i])) * scale
+            }
+        }
+
+        os_unfair_lock_lock(&lock)
+        let step = inputSampleRate / outRate
+        let cap = ring.count
+
+        if !hasPrevInSample {
+            prevInSample = samples[0]
+            hasPrevInSample = true
+        }
+
+        // Resample continuously across packet boundaries using linear interpolation
+        var pos = resamplePhase
+        let totalIn = Double(sampleCount)
+        while pos < totalIn {
+            let idx = Int(floor(pos))
+            let frac = Float(pos - Double(idx))
+            let s0: Float
+            let s1: Float
+            if idx <= 0 {
+                s0 = prevInSample
+                s1 = samples[0]
+            } else if idx < sampleCount {
+                s0 = samples[idx - 1]
+                s1 = samples[idx]
+            } else {
+                s0 = samples[sampleCount - 1]
+                s1 = samples[sampleCount - 1]
+            }
+            let outVal = s0 + (s1 - s0) * frac
+
+            if count >= cap {
+                readIdx = (readIdx + 1) % cap
+                count -= 1
+            }
+            ring[writeIdx] = outVal
+            writeIdx = (writeIdx + 1) % cap
+            count += 1
+            pos += step
+        }
+
+        resamplePhase = pos - totalIn
+        prevInSample = samples[sampleCount - 1]
+
+        // Trim oldest samples gently if network burst exceeds 220ms cap
+        if count > maxCapacityFrames {
+            let dropCount = count - trimTargetFrames
+            readIdx = (readIdx + dropCount) % cap
+            count -= dropCount
+        }
+
+        if !isPrimed && count >= startThreshold {
+            isPrimed = true
+        }
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func pullFrames(into dst: UnsafeMutablePointer<Float>, frameCount: Int) {
+        os_unfair_lock_lock(&lock)
+        let cap = ring.count
+        if !isPrimed {
+            // Smooth decay toward zero while priming to avoid pops
+            var s = lastSample
+            for i in 0..<frameCount {
+                s *= 0.92
+                dst[i] = s
+            }
+            lastSample = s
+            if count >= reprimeThreshold {
+                isPrimed = true
+            }
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+
+        if count >= frameCount {
+            for i in 0..<frameCount {
+                let s = ring[readIdx]
+                dst[i] = s
+                readIdx = (readIdx + 1) % cap
+            }
+            count -= frameCount
+            lastSample = dst[frameCount - 1]
+        } else {
+            let avail = count
+            for i in 0..<avail {
+                let s = ring[readIdx]
+                dst[i] = s
+                readIdx = (readIdx + 1) % cap
+            }
+            var s = avail > 0 ? dst[avail - 1] : lastSample
+            for i in avail..<frameCount {
+                s *= 0.92
+                dst[i] = s
+            }
+            lastSample = s
+            count = 0
+            isPrimed = false
+        }
+        os_unfair_lock_unlock(&lock)
+    }
+}
+
 /// Full-duplex AVAudioEngine with hardware VoiceProcessingIO (AEC + AGC + NS)
-/// converting between iPhone mic/speaker and HFP 16kHz/8kHz Int16 mono PCM.
+/// using a continuous AVAudioSourceNode jitter buffer for click-free HFP playback.
 private final class VoiceAudioEngineController {
     var onCapturedPCM: ((Data, Bool) -> Void)?
 
     private let queue = DispatchQueue(label: "com.droidcast.voice.audio", qos: .userInteractive)
+    private let jitterBuffer = DownlinkJitterBuffer()
     private var engine: AVAudioEngine?
-    private var playerNode: AVAudioPlayerNode?
+    private var sourceNode: AVAudioSourceNode?
     private var targetRate: Double = 16_000
     private var micMuted = false
-    private var pendingBuffers = 0
     private var uplinkConverter: AVAudioConverter?
-    private var downlinkConverter: AVAudioConverter?
-    private var downlinkInputFormat: AVAudioFormat?
-    private var mixerFormat: AVAudioFormat?
+    private var uplinkStaging: [UInt8] = []
 
     func setMicMuted(_ muted: Bool) {
         queue.async { [weak self] in
             self?.micMuted = muted
+            if muted {
+                self?.uplinkStaging.removeAll(keepingCapacity: true)
+            }
         }
     }
 
@@ -418,8 +572,7 @@ private final class VoiceAudioEngineController {
             guard let self, abs(self.targetRate - rate) > 1 else { return }
             self.targetRate = rate
             self.uplinkConverter = nil
-            self.downlinkConverter = nil
-            self.downlinkInputFormat = nil
+            self.uplinkStaging.removeAll(keepingCapacity: true)
         }
     }
 
@@ -440,61 +593,7 @@ private final class VoiceAudioEngineController {
     }
 
     func enqueueDownlinkPCM(_ data: Data, sampleRate: Double) {
-        queue.async { [weak self] in
-            guard let self, let engine = self.engine, let player = self.playerNode, engine.isRunning else { return }
-            if self.pendingBuffers > 6 {
-                return
-            }
-            let sampleCount = data.count / 2
-            guard sampleCount > 0 else { return }
-
-            if self.downlinkInputFormat == nil || abs((self.downlinkInputFormat?.sampleRate ?? 0) - sampleRate) > 1 {
-                self.downlinkInputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: true)
-                self.downlinkConverter = nil
-            }
-            guard let inFmt = self.downlinkInputFormat, let outFmt = self.mixerFormat else { return }
-            if self.downlinkConverter == nil {
-                self.downlinkConverter = AVAudioConverter(from: inFmt, to: outFmt)
-            }
-            guard let converter = self.downlinkConverter else { return }
-
-            guard let inBuf = AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: AVAudioFrameCount(sampleCount)) else { return }
-            inBuf.frameLength = AVAudioFrameCount(sampleCount)
-            if let ch = inBuf.int16ChannelData?[0] {
-                data.withUnsafeBytes { raw in
-                    if let base = raw.baseAddress {
-                        memcpy(ch, base, sampleCount * 2)
-                    }
-                }
-            }
-
-            let outCapacity = AVAudioFrameCount(ceil(Double(sampleCount) * (outFmt.sampleRate / inFmt.sampleRate)) + 64)
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: outCapacity) else { return }
-
-            var consumed = false
-            var convError: NSError?
-            converter.convert(to: outBuf, error: &convError) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return inBuf
-            }
-            guard convError == nil, outBuf.frameLength > 0 else { return }
-
-            self.pendingBuffers += 1
-            player.scheduleBuffer(outBuf) { [weak self] in
-                self?.queue.async {
-                    guard let self else { return }
-                    self.pendingBuffers = max(0, self.pendingBuffers - 1)
-                }
-            }
-            if !player.isPlaying {
-                player.play()
-            }
-        }
+        jitterBuffer.pushPCM16LE(data, inputSampleRate: sampleRate)
     }
 
     private func startLocked(targetSampleRate: Double) -> Bool {
@@ -512,16 +611,34 @@ private final class VoiceAudioEngineController {
             let input = eng.inputNode
             try? input.setVoiceProcessingEnabled(true)
 
-            let player = AVAudioPlayerNode()
-            eng.attach(player)
-
             let hwInFormat = input.outputFormat(forBus: 0)
             guard hwInFormat.sampleRate > 0, hwInFormat.channelCount > 0 else {
                 stopLocked()
                 return false
             }
+
             let outFmt = AVAudioFormat(standardFormatWithSampleRate: hwInFormat.sampleRate, channels: 1)!
-            eng.connect(player, to: eng.mainMixerNode, format: outFmt)
+            jitterBuffer.reset(outputSampleRate: outFmt.sampleRate)
+
+            let jb = self.jitterBuffer
+            let srcNode = AVAudioSourceNode(format: outFmt) { _, _, frameCount, audioBufferList -> OSStatus in
+                let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+                let frames = Int(frameCount)
+                if let firstBuf = abl.first, let mData = firstBuf.mData {
+                    let dst = mData.assumingMemoryBound(to: Float.self)
+                    jb.pullFrames(into: dst, frameCount: frames)
+                    // Mirror mono buffer if system ever provides extra channels
+                    for idx in 1..<abl.count {
+                        if let extraData = abl[idx].mData {
+                            memcpy(extraData, dst, frames * MemoryLayout<Float>.size)
+                        }
+                    }
+                }
+                return noErr
+            }
+
+            eng.attach(srcNode)
+            eng.connect(srcNode, to: eng.mainMixerNode, format: outFmt)
             eng.connect(eng.mainMixerNode, to: eng.outputNode, format: nil)
 
             input.installTap(onBus: 0, bufferSize: 1024, format: hwInFormat) { [weak self] buffer, _ in
@@ -529,12 +646,10 @@ private final class VoiceAudioEngineController {
             }
 
             try eng.start()
-            player.play()
 
             self.engine = eng
-            self.playerNode = player
-            self.mixerFormat = outFmt
-            self.pendingBuffers = 0
+            self.sourceNode = srcNode
+            self.uplinkStaging.removeAll(keepingCapacity: true)
             return true
         } catch {
             stopLocked()
@@ -544,15 +659,11 @@ private final class VoiceAudioEngineController {
 
     private func stopLocked() {
         engine?.inputNode.removeTap(onBus: 0)
-        playerNode?.stop()
         engine?.stop()
         engine = nil
-        playerNode = nil
+        sourceNode = nil
         uplinkConverter = nil
-        downlinkConverter = nil
-        downlinkInputFormat = nil
-        mixerFormat = nil
-        pendingBuffers = 0
+        uplinkStaging.removeAll(keepingCapacity: true)
     }
 
     private func handleMicBuffer(_ buffer: AVAudioPCMBuffer) {
@@ -584,14 +695,15 @@ private final class VoiceAudioEngineController {
             guard convErr == nil, outBuf.frameLength > 0, let ch = outBuf.int16ChannelData?[0] else { return }
 
             let totalBytes = Int(outBuf.frameLength) * 2
-            let pcmData = Data(bytes: ch, count: totalBytes)
-            let chunkBytes = 640 // ~20ms @ 16kHz (or 40ms @ 8kHz), well under 2048 frame limit
-            var offset = 0
-            while offset < pcmData.count {
-                let end = min(offset + chunkBytes, pcmData.count)
-                let slice = pcmData.subdata(in: offset..<end)
+            let rawPtr = UnsafeRawBufferPointer(start: ch, count: totalBytes)
+            self.uplinkStaging.append(contentsOf: rawPtr)
+
+            // Batch uplink into clean 30ms frames (960B @ 16kHz, 480B @ 8kHz)
+            let chunkBytes = rate > 12_000 ? 960 : 480
+            while self.uplinkStaging.count >= chunkBytes {
+                let slice = Data(self.uplinkStaging[0..<chunkBytes])
+                self.uplinkStaging.removeFirst(chunkBytes)
                 self.onCapturedPCM?(slice, rate > 12_000)
-                offset = end
             }
         }
     }

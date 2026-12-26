@@ -237,6 +237,8 @@ struct RemoteScreenView: View {
 
             Spacer()
 
+            VoiceCallTopBarIcon(voiceBridge: viewModel.voiceBridge)
+
             if viewModel.hasSavedUnlockPIN {
                 Button {
                     viewModel.unlockDeviceNow(onlyIfLocked: false)
@@ -353,91 +355,90 @@ private struct VoiceCallBarButton: View {
     }
 }
 
+private struct VoiceCallTopBarIcon: View {
+    @ObservedObject var voiceBridge: VoiceBridgeClient
+
+    var body: some View {
+        if voiceBridge.isVoiceSessionActive || voiceBridge.callActive {
+            HStack(spacing: 8) {
+                Button {
+                    voiceBridge.toggleMicMute()
+                } label: {
+                    Image(systemName: voiceBridge.isMicMuted ? "mic.slash.fill" : "mic.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(voiceBridge.isMicMuted ? LiquidGlassPalette.danger : LiquidGlassPalette.emerald)
+                        .frame(width: 34, height: 34)
+                        .liquidGlassCircle()
+                }
+                .buttonStyle(LiquidGlassPressStyle())
+                .accessibilityLabel(voiceBridge.isMicMuted ? "取消静音麦克风" : "静音麦克风")
+
+                if voiceBridge.callActive {
+                    Button {
+                        voiceBridge.hangupCall()
+                    } label: {
+                        Image(systemName: "phone.down.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(LiquidGlassPalette.danger.opacity(0.92), in: Circle())
+                            .overlay(Circle().strokeBorder(.white.opacity(0.28), lineWidth: 0.7))
+                            .shadow(color: LiquidGlassPalette.danger.opacity(0.4), radius: 8, y: 3)
+                    }
+                    .buttonStyle(LiquidGlassPressStyle())
+                    .accessibilityLabel("挂断通话")
+                }
+            }
+            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+        }
+    }
+}
+
 private struct VoiceCallOverlayView: View {
     @ObservedObject var voiceBridge: VoiceBridgeClient
 
-    private var shouldShow: Bool {
-        voiceBridge.callSetupState > 0 || voiceBridge.callActive || voiceBridge.isVoiceSessionActive
-    }
-
-    private var titleText: String {
-        let num = voiceBridge.callerNumber.isEmpty ? "蓝牙通话" : voiceBridge.callerNumber
-        switch voiceBridge.callSetupState {
-        case 1: return "来电 · \(num)"
-        case 2, 3: return "正在呼叫 · \(num)"
-        default: return voiceBridge.callActive ? "通话中 · \(num)" : "双向语音已开启"
-        }
-    }
-
     var body: some View {
-        if shouldShow {
+        // Only show a compact floating pill while an incoming call is actively ringing
+        if voiceBridge.callSetupState == 1 {
+            let num = voiceBridge.callerNumber.isEmpty ? "蓝牙来电" : voiceBridge.callerNumber
             VStack {
                 HStack(spacing: 10) {
                     Circle()
-                        .fill(voiceBridge.callSetupState == 1 ? LiquidGlassPalette.accentCyan : LiquidGlassPalette.emerald)
-                        .frame(width: 8, height: 8)
-                        .shadow(color: LiquidGlassPalette.emerald.opacity(0.8), radius: 4)
+                        .fill(LiquidGlassPalette.emerald)
+                        .frame(width: 7, height: 7)
+                        .shadow(color: LiquidGlassPalette.emerald.opacity(0.85), radius: 4)
 
-                    Text(titleText)
+                    Text("来电 · \(num)")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
 
-                    Spacer(minLength: 4)
-
-                    if voiceBridge.callSetupState == 1 {
-                        Button {
-                            voiceBridge.answerCall()
-                        } label: {
-                            Image(systemName: "phone.fill")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(LiquidGlassPalette.emerald, in: Capsule())
-                        }
+                    Button {
+                        voiceBridge.answerCall()
+                    } label: {
+                        Image(systemName: "phone.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                            .background(LiquidGlassPalette.emerald, in: Circle())
                     }
+                    .buttonStyle(LiquidGlassPressStyle())
 
-                    if voiceBridge.isVoiceSessionActive {
-                        Button {
-                            voiceBridge.toggleMicMute()
-                        } label: {
-                            Image(systemName: voiceBridge.isMicMuted ? "mic.slash.fill" : "mic.fill")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(voiceBridge.isMicMuted ? LiquidGlassPalette.danger : .white)
-                                .frame(width: 30, height: 30)
-                                .liquidGlassCircle()
-                        }
+                    Button {
+                        voiceBridge.hangupCall()
+                    } label: {
+                        Image(systemName: "phone.down.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                            .background(LiquidGlassPalette.danger, in: Circle())
                     }
-
-                    if voiceBridge.callActive || voiceBridge.callSetupState > 0 {
-                        Button {
-                            voiceBridge.hangupCall()
-                        } label: {
-                            Image(systemName: "phone.down.fill")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(LiquidGlassPalette.danger, in: Capsule())
-                        }
-                    } else if voiceBridge.isVoiceSessionActive {
-                        Button {
-                            voiceBridge.toggleVoiceSession()
-                        } label: {
-                            Text("关闭")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .liquidGlassCapsule()
-                        }
-                    }
+                    .buttonStyle(LiquidGlassPressStyle())
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .liquidGlassCard(cornerRadius: 20)
-                .padding(.horizontal, 14)
+                .padding(.leading, 14)
+                .padding(.trailing, 8)
+                .padding(.vertical, 7)
+                .liquidGlassCapsule(prominent: true)
                 .padding(.top, 56)
 
                 Spacer()
