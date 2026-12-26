@@ -33,12 +33,14 @@ static const char *TAG = "remote-voice";
 
 #define BT_DEVICE_NAME        "remote-voice"
 #define TCP_PORT              27189
+#define UDP_PORT              27190
 #define FRAME_MAGIC_0         0xAA
 #define FRAME_MAGIC_1         0x55
 #define FRAME_TYPE_DOWNLINK   0x01
 #define FRAME_TYPE_UPLINK     0x02
 #define FRAME_TYPE_STATUS     0x03
 #define FRAME_TYPE_COMMAND    0x04
+#define FRAME_TYPE_UDP_HELLO  0x05
 
 #define CMD_ANSWER_CALL       0x01
 #define CMD_HANGUP_CALL       0x02
@@ -49,11 +51,146 @@ static const char *TAG = "remote-voice";
 #define RINGBUF_SIZE          16384
 #define MAX_UPLINK_QUEUE      6400
 
+// Standard IMA/DVI-ADPCM tables (shared identically with iOS VoiceBridgeClient.swift)
+static const int8_t k_adpcm_index_table[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+};
+
+static const int16_t k_adpcm_step_table[89] = {
+        7,     8,     9,    10,    11,    12,    13,    14,    16,    17,
+       19,    21,    23,    25,    28,    31,    34,    37,    41,    45,
+       50,    55,    60,    66,    73,    80,    88,    97,   107,   118,
+      130,   143,   157,   173,   190,   209,   230,   253,   279,   307,
+      337,   371,   408,   449,   494,   544,   598,   658,   724,   796,
+      876,   963,  1060,  1166,  1282,  1411,  1552,  1707,  1878,  2066,
+     2272,  2499,  2749,  3024,  3327,  3660,  4026,  4428,  4871,  5358,
+     5894,  6484,  7132,  7845,  8630,  9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+typedef struct {
+    int32_t predictor;
+    int32_t step_index;
+} adpcm_state_t;
+
+static adpcm_state_t s_enc_state = {0, 0};
+
+// Encodes `sample_count` Int16 LE samples into `out`.
+// Format: [sample0_lo, sample0_hi, step_index, odd_flag] + packed 4-bit nibbles (low first).
+// Returns total encoded byte length (4 + (sample_count - 1 + 1) / 2).
+static size_t adpcm_encode_block(const int16_t *samples, size_t sample_count, uint8_t *out, adpcm_state_t *state) {
+    if (sample_count == 0) return 0;
+    int32_t pred = samples[0];
+    int32_t idx = state->step_index;
+    if (idx < 0) idx = 0;
+    if (idx > 88) idx = 88;
+
+    size_t nibbles = sample_count - 1;
+    out[0] = (uint8_t)(pred & 0xFF);
+    out[1] = (uint8_t)((pred >> 8) & 0xFF);
+    out[2] = (uint8_t)idx;
+    out[3] = (uint8_t)(nibbles & 1);
+
+    size_t out_pos = 4;
+    uint8_t pending = 0;
+    for (size_t i = 1; i < sample_count; i++) {
+        int32_t diff = (int32_t)samples[i] - pred;
+        uint8_t code = 0;
+        if (diff < 0) {
+            code = 8;
+            diff = -diff;
+        }
+        int32_t step = k_adpcm_step_table[idx];
+        int32_t vpdiff = step >> 3;
+        if (diff >= step) {
+            code |= 4;
+            diff -= step;
+            vpdiff += step;
+        }
+        step >>= 1;
+        if (diff >= step) {
+            code |= 2;
+            diff -= step;
+            vpdiff += step;
+        }
+        step >>= 1;
+        if (diff >= step) {
+            code |= 1;
+            vpdiff += step;
+        }
+        if (code & 8) pred -= vpdiff;
+        else pred += vpdiff;
+        if (pred > 32767) pred = 32767;
+        if (pred < -32768) pred = -32768;
+
+        idx += k_adpcm_index_table[code];
+        if (idx < 0) idx = 0;
+        if (idx > 88) idx = 88;
+
+        if (((i - 1) & 1) == 0) {
+            pending = code & 0x0F;
+        } else {
+            out[out_pos++] = (uint8_t)(pending | ((code & 0x0F) << 4));
+        }
+    }
+    if (nibbles & 1) {
+        out[out_pos++] = pending;
+    }
+
+    state->predictor = pred;
+    state->step_index = idx;
+    return out_pos;
+}
+
+static size_t adpcm_decode_block(const uint8_t *in, size_t in_len, int16_t *out, size_t max_samples) {
+    if (in_len < 4 || max_samples == 0) return 0;
+    int32_t pred = (int16_t)((uint16_t)in[0] | ((uint16_t)in[1] << 8));
+    int32_t idx = in[2];
+    if (idx > 88) idx = 88;
+    uint8_t odd_flag = in[3] & 1;
+
+    size_t data_bytes = in_len - 4;
+    size_t nibbles = (data_bytes * 2 > odd_flag) ? (data_bytes * 2 - odd_flag) : 0;
+    size_t count = 1 + nibbles;
+    if (count > max_samples) count = max_samples;
+
+    out[0] = (int16_t)pred;
+    for (size_t k = 0; k + 1 < count; k++) {
+        uint8_t byte = in[4 + (k >> 1)];
+        uint8_t code = (k & 1) ? ((byte >> 4) & 0x0F) : (byte & 0x0F);
+
+        int32_t step = k_adpcm_step_table[idx];
+        int32_t vpdiff = step >> 3;
+        if (code & 4) vpdiff += step;
+        if (code & 2) vpdiff += (step >> 1);
+        if (code & 1) vpdiff += (step >> 2);
+
+        if (code & 8) pred -= vpdiff;
+        else pred += vpdiff;
+        if (pred > 32767) pred = 32767;
+        if (pred < -32768) pred = -32768;
+
+        idx += k_adpcm_index_table[code];
+        if (idx < 0) idx = 0;
+        if (idx > 88) idx = 88;
+
+        out[k + 1] = (int16_t)pred;
+    }
+    return count;
+}
+
 static RingbufHandle_t s_downlink_rb = NULL;
 static RingbufHandle_t s_uplink_rb   = NULL;
 static SemaphoreHandle_t s_sock_mutex = NULL;
 static volatile int s_client_sock = -1;
 static bool s_mdns_started = false;
+
+static SemaphoreHandle_t s_udp_mutex = NULL;
+static volatile int s_udp_sock = -1;
+static struct sockaddr_in s_udp_peer = {0};
+static volatile bool s_has_udp_peer = false;
+static uint16_t s_udp_tx_seq = 0;
 
 static volatile bool s_bt_connected = false;
 static volatile uint8_t s_audio_state = 0; // 0=none, 1=8kHz CVSD, 2=16kHz mSBC
@@ -154,7 +291,25 @@ static void send_status_frame(void) {
     }
 }
 
-// MARK: - Bluetooth HFP Callbacks
+static void push_uplink_pcm(const uint8_t *pcm, size_t len) {
+    if (!s_uplink_rb || len == 0) return;
+    size_t free_sz = xRingbufferGetCurFreeSize(s_uplink_rb);
+    size_t used_sz = (RINGBUF_SIZE > free_sz) ? (RINGBUF_SIZE - free_sz) : 0;
+    if (used_sz > MAX_UPLINK_QUEUE) {
+        // Drop only ~60ms of oldest uplink audio instead of wiping the whole buffer
+        size_t to_drop = 1920;
+        while (to_drop > 0) {
+            size_t dropped = 0;
+            void *old = xRingbufferReceiveUpTo(s_uplink_rb, &dropped, 0, to_drop);
+            if (!old || dropped == 0) break;
+            vRingbufferReturnItem(s_uplink_rb, old);
+            to_drop -= dropped;
+        }
+    }
+    xRingbufferSend(s_uplink_rb, pcm, len, 0);
+}
+
+// MARK: - Bluetooth HFP Callbacks (exact 1:1 SCO clock lock)
 
 static void bt_hf_incoming_cb(const uint8_t *buf, uint32_t len) {
     if (!buf || len == 0 || !s_downlink_rb) return;
@@ -166,6 +321,7 @@ static void bt_hf_incoming_cb(const uint8_t *buf, uint32_t len) {
         }
         xRingbufferSend(s_downlink_rb, buf, len, 0);
     }
+    // Single 1:1 SCO clock pull per incoming SCO tick
     esp_hf_client_outgoing_data_ready();
 }
 
@@ -211,6 +367,8 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
                 s_caller_number[0] = '\0';
                 flush_ringbuffer(s_downlink_rb);
                 flush_ringbuffer(s_uplink_rb);
+                s_enc_state.predictor = 0;
+                s_enc_state.step_index = 0;
                 esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
                 s_status_dirty = true;
                 ESP_LOGI(TAG, "BT HFP disconnected");
@@ -227,6 +385,8 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
             }
             flush_ringbuffer(s_downlink_rb);
             flush_ringbuffer(s_uplink_rb);
+            s_enc_state.predictor = 0;
+            s_enc_state.step_index = 0;
             s_status_dirty = true;
             ESP_LOGI(TAG, "BT audio state=%u", (unsigned)s_audio_state);
             break;
@@ -346,60 +506,140 @@ static void init_wifi(void) {
     esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
 }
 
-// MARK: - TCP Server & Framing
+// MARK: - UDP Audio Server (port 27190, 4:1 IMA-ADPCM, 20ms packets)
 
-static void tcp_tx_task(void *arg) {
-    TickType_t last_status_tick = 0;
-    TickType_t batch_start_tick = 0;
-    static uint8_t batch[960];
+static void udp_rx_task(void *arg) {
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (sock < 0) {
+        ESP_LOGE(TAG, "UDP socket() failed: errno=%d", errno);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    int opt = 1;
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(UDP_PORT);
+
+    if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        ESP_LOGE(TAG, "UDP bind() failed: errno=%d", errno);
+        close(sock);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    if (xSemaphoreTake(s_udp_mutex, portMAX_DELAY) == pdTRUE) {
+        s_udp_sock = sock;
+        xSemaphoreGive(s_udp_mutex);
+    }
+    ESP_LOGI(TAG, "UDP audio listening on port %d", UDP_PORT);
+
+    static uint8_t rx_pkt[512];
+    static int16_t decoded_pcm[512];
+
+    while (1) {
+        struct sockaddr_in from = {0};
+        socklen_t from_len = sizeof(from);
+        int n = recvfrom(sock, rx_pkt, sizeof(rx_pkt), 0, (struct sockaddr *)&from, &from_len);
+        if (n < 6) {
+            continue;
+        }
+        if (rx_pkt[0] != FRAME_MAGIC_0 || rx_pkt[1] != FRAME_MAGIC_1) {
+            continue;
+        }
+        uint8_t type = rx_pkt[2];
+
+        if (type == FRAME_TYPE_UDP_HELLO || type == FRAME_TYPE_UPLINK) {
+            if (xSemaphoreTake(s_udp_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                s_udp_peer = from;
+                s_has_udp_peer = true;
+                xSemaphoreGive(s_udp_mutex);
+            }
+        }
+
+        if (type == FRAME_TYPE_UPLINK && n > 10) {
+            size_t samples = adpcm_decode_block(rx_pkt + 6, (size_t)(n - 6), decoded_pcm, 512);
+            if (samples > 0) {
+                push_uplink_pcm((const uint8_t *)decoded_pcm, samples * 2);
+            }
+        }
+    }
+}
+
+static void udp_tx_task(void *arg) {
+    static uint8_t batch[640]; // max 20ms @ 16kHz = 320 samples * 2 bytes
+    static uint8_t udp_pkt[6 + 4 + 320];
     size_t batch_len = 0;
 
     while (1) {
-        if (s_downlink_rb && s_client_sock >= 0) {
-            size_t target_bytes = (s_audio_state == 2) ? 960 : 480; // ~30ms @ 16kHz / 8kHz
+        if (s_downlink_rb && s_audio_state > 0 && s_has_udp_peer && s_udp_sock >= 0) {
+            size_t target_bytes = (s_audio_state == 2) ? 640 : 320; // 20ms frame
             size_t want = (batch_len < target_bytes) ? (target_bytes - batch_len) : 0;
             if (want > 0) {
                 size_t got = 0;
                 void *item = xRingbufferReceiveUpTo(s_downlink_rb, &got, pdMS_TO_TICKS(10), want);
                 if (item && got > 0) {
-                    if (batch_len == 0) {
-                        batch_start_tick = xTaskGetTickCount();
-                    }
                     memcpy(batch + batch_len, item, got);
                     batch_len += got;
                     vRingbufferReturnItem(s_downlink_rb, item);
                 }
             }
 
-            TickType_t now = xTaskGetTickCount();
-            bool ready_full = (batch_len >= target_bytes);
-            bool ready_timeout = (batch_len >= 2) && ((now - batch_start_tick) >= pdMS_TO_TICKS(25));
-            if (ready_full || ready_timeout) {
-                size_t send_len = batch_len & ~((size_t)1); // keep Int16 sample alignment
-                if (send_len > 0) {
-                    uint8_t flags = (s_audio_state == 2) ? 0x01 : 0x00;
-                    tcp_send_frame(FRAME_TYPE_DOWNLINK, flags, batch, (uint16_t)send_len);
-                    size_t rem = batch_len - send_len;
-                    if (rem > 0) {
-                        batch[0] = batch[send_len];
+            if (batch_len >= target_bytes) {
+                size_t sample_count = target_bytes / 2;
+                uint16_t seq = s_udp_tx_seq++;
+                udp_pkt[0] = FRAME_MAGIC_0;
+                udp_pkt[1] = FRAME_MAGIC_1;
+                udp_pkt[2] = FRAME_TYPE_DOWNLINK;
+                udp_pkt[3] = (s_audio_state == 2) ? 0x01 : 0x00;
+                udp_pkt[4] = (uint8_t)(seq & 0xFF);
+                udp_pkt[5] = (uint8_t)((seq >> 8) & 0xFF);
+
+                size_t enc_len = adpcm_encode_block((const int16_t *)batch, sample_count, udp_pkt + 6, &s_enc_state);
+
+                struct sockaddr_in peer;
+                int sock = -1;
+                bool can_send = false;
+                if (xSemaphoreTake(s_udp_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                    if (s_has_udp_peer && s_udp_sock >= 0) {
+                        peer = s_udp_peer;
+                        sock = s_udp_sock;
+                        can_send = true;
                     }
-                    batch_len = rem;
-                    if (batch_len > 0) {
-                        batch_start_tick = now;
-                    }
+                    xSemaphoreGive(s_udp_mutex);
                 }
+                if (can_send) {
+                    sendto(sock, udp_pkt, 6 + enc_len, 0, (struct sockaddr *)&peer, sizeof(peer));
+                }
+
+                size_t rem = batch_len - target_bytes;
+                if (rem > 0) {
+                    memmove(batch, batch + target_bytes, rem);
+                }
+                batch_len = rem;
             }
         } else {
             batch_len = 0;
-            vTaskDelay(pdMS_TO_TICKS(20));
+            vTaskDelay(pdMS_TO_TICKS(15));
         }
+    }
+}
 
+// MARK: - TCP Control & Status Server (port 27189)
+
+static void tcp_status_task(void *arg) {
+    TickType_t last_status_tick = 0;
+    while (1) {
         TickType_t now = xTaskGetTickCount();
         if (s_client_sock >= 0 && (s_status_dirty || (now - last_status_tick) >= pdMS_TO_TICKS(2000))) {
             s_status_dirty = false;
             last_status_tick = now;
             send_status_frame();
         }
+        vTaskDelay(pdMS_TO_TICKS(40));
     }
 }
 
@@ -446,7 +686,7 @@ static void tcp_server_task(void *arg) {
     ESP_LOGI(TAG, "TCP server listening on port %d", TCP_PORT);
 
     static uint8_t f_payload[MAX_PAYLOAD_LEN];
-    uint8_t rx_buf[1024];
+    uint8_t rx_buf[512];
 
     while (1) {
         struct sockaddr_in client_addr;
@@ -526,24 +766,8 @@ static void tcp_server_task(void *arg) {
                         break;
                     case ST_CSUM:
                         if (b == f_csum) {
-                            if (f_type == FRAME_TYPE_UPLINK && f_len > 0 && s_uplink_rb) {
-                                size_t free_sz = xRingbufferGetCurFreeSize(s_uplink_rb);
-                                size_t used_sz = (RINGBUF_SIZE > free_sz) ? (RINGBUF_SIZE - free_sz) : 0;
-                                if (used_sz > MAX_UPLINK_QUEUE) {
-                                    // Drop only ~60ms of oldest uplink audio instead of wiping the whole buffer
-                                    size_t to_drop = 1920;
-                                    while (to_drop > 0) {
-                                        size_t dropped = 0;
-                                        void *old = xRingbufferReceiveUpTo(s_uplink_rb, &dropped, 0, to_drop);
-                                        if (!old || dropped == 0) break;
-                                        vRingbufferReturnItem(s_uplink_rb, old);
-                                        to_drop -= dropped;
-                                    }
-                                }
-                                xRingbufferSend(s_uplink_rb, f_payload, f_len, 0);
-                                if (s_audio_state > 0) {
-                                    esp_hf_client_outgoing_data_ready();
-                                }
+                            if (f_type == FRAME_TYPE_UPLINK && f_len > 0) {
+                                push_uplink_pcm(f_payload, f_len);
                             } else if (f_type == FRAME_TYPE_COMMAND) {
                                 handle_command(f_payload, f_len);
                             }
@@ -575,6 +799,7 @@ void app_main(void) {
     s_downlink_rb = xRingbufferCreate(RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
     s_uplink_rb   = xRingbufferCreate(RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
     s_sock_mutex  = xSemaphoreCreateMutex();
+    s_udp_mutex   = xSemaphoreCreateMutex();
 
     init_wifi();
 
@@ -606,8 +831,10 @@ void app_main(void) {
 
     esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
 
-    xTaskCreate(tcp_tx_task, "tcp_tx", 4096, NULL, 10, NULL);
-    xTaskCreate(tcp_server_task, "tcp_srv", 6144, NULL, 10, NULL);
+    xTaskCreate(tcp_status_task, "tcp_stat", 3072, NULL, 6, NULL);
+    xTaskCreate(tcp_server_task, "tcp_srv", 4096, NULL, 6, NULL);
+    xTaskCreate(udp_tx_task, "udp_tx", 4096, NULL, 12, NULL);
+    xTaskCreate(udp_rx_task, "udp_rx", 4096, NULL, 12, NULL);
 
     if (load_peer_bda_nvs(s_peer_bda)) {
         s_has_peer_bda = true;

@@ -1,10 +1,324 @@
 import Foundation
 import Network
 import AVFoundation
+import os
 
-/// Connects over LAN TCP (_droidcast-voice._tcp) to the Mac mini VoiceBridge daemon,
-/// relaying bidirectional HFP call audio (16kHz mSBC / 8kHz CVSD) and call control
-/// to/from the ESP32-WROVER Bluetooth Classic HFP gateway.
+/// Standard IMA/DVI-ADPCM codec (byte-for-byte identical to Firmware/esp32-hfp-bridge/src/main.c).
+/// Block format: [sample0_lo, sample0_hi, step_index, odd_flag] + low-nibble-first 4-bit codes.
+final class IMAADPCMCodec {
+    private static let indexTable: [Int] = [
+        -1, -1, -1, -1, 2, 4, 6, 8,
+        -1, -1, -1, -1, 2, 4, 6, 8
+    ]
+
+    private static let stepTable: [Int] = [
+            7,     8,     9,    10,    11,    12,    13,    14,    16,    17,
+           19,    21,    23,    25,    28,    31,    34,    37,    41,    45,
+           50,    55,    60,    66,    73,    80,    88,    97,   107,   118,
+          130,   143,   157,   173,   190,   209,   230,   253,   279,   307,
+          337,   371,   408,   449,   494,   544,   598,   658,   724,   796,
+          876,   963,  1060,  1166,  1282,  1411,  1552,  1707,  1878,  2066,
+         2272,  2499,  2749,  3024,  3327,  3660,  4026,  4428,  4871,  5358,
+         5894,  6484,  7132,  7845,  8630,  9493, 10442, 11487, 12635, 13899,
+        15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+    ]
+
+    private var encoderStepIndex: Int = 0
+
+    func resetEncoder() {
+        encoderStepIndex = 0
+    }
+
+    func encode(pcm16LE: [Int16]) -> Data {
+        guard !pcm16LE.isEmpty else { return Data() }
+        var pred = Int(pcm16LE[0])
+        var idx = max(0, min(88, encoderStepIndex))
+        let nibbles = pcm16LE.count - 1
+
+        var out = Data(capacity: 4 + (nibbles + 1) / 2)
+        out.append(UInt8(truncatingIfNeeded: pred))
+        out.append(UInt8(truncatingIfNeeded: pred >> 8))
+        out.append(UInt8(idx))
+        out.append(UInt8(nibbles & 1))
+
+        var pending: UInt8 = 0
+        for i in 1..<pcm16LE.count {
+            var diff = Int(pcm16LE[i]) - pred
+            var code: UInt8 = 0
+            if diff < 0 {
+                code = 8
+                diff = -diff
+            }
+            var step = Self.stepTable[idx]
+            var vpdiff = step >> 3
+            if diff >= step {
+                code |= 4
+                diff -= step
+                vpdiff += step
+            }
+            step >>= 1
+            if diff >= step {
+                code |= 2
+                diff -= step
+                vpdiff += step
+            }
+            step >>= 1
+            if diff >= step {
+                code |= 1
+                vpdiff += step
+            }
+            if (code & 8) != 0 {
+                pred -= vpdiff
+            } else {
+                pred += vpdiff
+            }
+            if pred > 32767 { pred = 32767 }
+            if pred < -32768 { pred = -32768 }
+
+            idx += Self.indexTable[Int(code)]
+            if idx < 0 { idx = 0 }
+            if idx > 88 { idx = 88 }
+
+            if ((i - 1) & 1) == 0 {
+                pending = code & 0x0F
+            } else {
+                out.append(pending | ((code & 0x0F) << 4))
+            }
+        }
+        if (nibbles & 1) != 0 {
+            out.append(pending)
+        }
+
+        encoderStepIndex = idx
+        return out
+    }
+
+    static func decode(block: UnsafeRawBufferPointer) -> [Float] {
+        guard block.count >= 4 else { return [] }
+        let lo = UInt16(block[0])
+        let hi = UInt16(block[1])
+        var pred = Int(Int16(bitPattern: lo | (hi << 8)))
+        var idx = min(88, Int(block[2]))
+        let oddFlag = Int(block[3] & 1)
+
+        let dataBytes = block.count - 4
+        let nibbles = dataBytes * 2 > oddFlag ? dataBytes * 2 - oddFlag : 0
+        let sampleCount = 1 + nibbles
+        var out = [Float](repeating: 0, count: sampleCount)
+        let scale: Float = 1.0 / 32768.0
+        out[0] = Float(pred) * scale
+
+        for k in 0..<nibbles {
+            let byte = block[4 + (k >> 1)]
+            let code = (k & 1) != 0 ? Int((byte >> 4) & 0x0F) : Int(byte & 0x0F)
+
+            let step = Self.stepTable[idx]
+            var vpdiff = step >> 3
+            if (code & 4) != 0 { vpdiff += step }
+            if (code & 2) != 0 { vpdiff += (step >> 1) }
+            if (code & 1) != 0 { vpdiff += (step >> 2) }
+
+            if (code & 8) != 0 {
+                pred -= vpdiff
+            } else {
+                pred += vpdiff
+            }
+            if pred > 32767 { pred = 32767 }
+            if pred < -32768 { pred = -32768 }
+
+            idx += Self.indexTable[code]
+            if idx < 0 { idx = 0 }
+            if idx > 88 { idx = 88 }
+
+            out[k + 1] = Float(pred) * scale
+        }
+        return out
+    }
+}
+
+/// Real-time UDP audio transport running 100% off @MainActor on `networkQueue`.
+/// Handles 4:1 IMA-ADPCM encoding/decoding, sequence filtering, and 2s HELLO keepalives.
+private final class VoiceUDPTransport {
+    private let queue: DispatchQueue
+    private let jitterBuffer: DownlinkJitterBuffer
+    private let adpcm = IMAADPCMCodec()
+
+    private var connection: NWConnection?
+    private var keepaliveTimer: DispatchSourceTimer?
+    private var txSeq: UInt16 = 0
+    private var lastRxSeq: UInt16 = 0
+    private var hasRxSeq = false
+    private var active = false
+    private var micMuted = false
+    private var isVoiceActive = false
+
+    private static let udpPort: UInt16 = 27190
+    private static let typeDownlink: UInt8 = 0x01
+    private static let typeUplink: UInt8 = 0x02
+    private static let typeHello: UInt8 = 0x05
+
+    var onAudioPacketWhileInactive: ((Double) -> Void)?
+
+    init(queue: DispatchQueue, jitterBuffer: DownlinkJitterBuffer) {
+        self.queue = queue
+        self.jitterBuffer = jitterBuffer
+    }
+
+    func setMicMuted(_ muted: Bool) {
+        queue.async { [weak self] in
+            self?.micMuted = muted
+            if muted {
+                self?.adpcm.resetEncoder()
+            }
+        }
+    }
+
+    func setVoiceActive(_ isActive: Bool) {
+        queue.async { [weak self] in
+            self?.isVoiceActive = isActive
+            if isActive {
+                self?.adpcm.resetEncoder()
+            }
+        }
+    }
+
+    func start(host: String) {
+        queue.async { [weak self] in
+            self?.startLocked(host: host)
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.stopLocked()
+        }
+    }
+
+    func sendUplinkSamples(_ samples: [Int16], isWideband: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.active, self.isVoiceActive, !self.micMuted, let conn = self.connection else { return }
+            let encoded = self.adpcm.encode(pcm16LE: samples)
+            guard !encoded.isEmpty else { return }
+
+            let seq = self.txSeq
+            self.txSeq &+= 1
+
+            var pkt = Data(capacity: 6 + encoded.count)
+            pkt.append(0xAA)
+            pkt.append(0x55)
+            pkt.append(Self.typeUplink)
+            pkt.append(isWideband ? 0x01 : 0x00)
+            pkt.append(UInt8(seq & 0xFF))
+            pkt.append(UInt8((seq >> 8) & 0xFF))
+            pkt.append(encoded)
+
+            conn.send(content: pkt, completion: .contentProcessed { _ in })
+        }
+    }
+
+    private func startLocked(host: String) {
+        stopLocked()
+        guard let port = NWEndpoint.Port(rawValue: Self.udpPort) else { return }
+        let params = NWParameters.udp
+        if let ipOpts = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+            ipOpts.version = .v4
+        }
+
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+        connection = conn
+        active = true
+        hasRxSeq = false
+        txSeq = 0
+        adpcm.resetEncoder()
+
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self, self.connection === conn else { return }
+            if case .ready = state {
+                self.sendHelloLocked()
+                self.startKeepaliveLocked()
+                self.receiveLoopLocked(on: conn)
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private func stopLocked() {
+        active = false
+        keepaliveTimer?.cancel()
+        keepaliveTimer = nil
+        connection?.cancel()
+        connection = nil
+        hasRxSeq = false
+    }
+
+    private func sendHelloLocked() {
+        guard active, let conn = connection else { return }
+        let seq = txSeq
+        txSeq &+= 1
+        let pkt = Data([0xAA, 0x55, Self.typeHello, 0, UInt8(seq & 0xFF), UInt8((seq >> 8) & 0xFF)])
+        conn.send(content: pkt, completion: .contentProcessed { _ in })
+    }
+
+    private func startKeepaliveLocked() {
+        keepaliveTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        timer.setEventHandler { [weak self] in
+            self?.sendHelloLocked()
+        }
+        timer.resume()
+        keepaliveTimer = timer
+    }
+
+    private func receiveLoopLocked(on conn: NWConnection) {
+        conn.receiveMessage { [weak self] data, _, _, error in
+            guard let self, self.connection === conn, self.active else { return }
+            if let data, data.count > 10 {
+                self.handlePacketLocked(data)
+            }
+            if error != nil {
+                return
+            }
+            self.receiveLoopLocked(on: conn)
+        }
+    }
+
+    private func handlePacketLocked(_ data: Data) {
+        data.withUnsafeBytes { raw in
+            guard raw.count > 10, raw[0] == 0xAA, raw[1] == 0x55 else { return }
+            let type = raw[2]
+            guard type == Self.typeDownlink else { return }
+
+            let flags = raw[3]
+            let seq = UInt16(raw[4]) | (UInt16(raw[5]) << 8)
+            if hasRxSeq {
+                let delta = Int16(bitPattern: seq &- lastRxSeq)
+                // Drop stale out-of-order packets while tolerating ESP32 reboot wrap
+                if delta <= 0 && delta > -100 {
+                    return
+                }
+            }
+            hasRxSeq = true
+            lastRxSeq = seq
+
+            let sampleRate: Double = (flags & 0x01) != 0 ? 16_000 : 8_000
+            if !isVoiceActive {
+                onAudioPacketWhileInactive?(sampleRate)
+                return
+            }
+
+            let payloadSlice = UnsafeRawBufferPointer(rebasing: raw[6...])
+            let floatSamples = IMAADPCMCodec.decode(block: payloadSlice)
+            if !floatSamples.isEmpty {
+                jitterBuffer.pushFloatSamples(floatSamples, inputSampleRate: sampleRate)
+            }
+        }
+    }
+}
+
+/// Connects directly over LAN to the standalone ESP32-WROVER HFP gateway (_droidcast-voice._tcp):
+/// - TCP :27189 for reliable status JSON & call control commands (answer/hangup)
+/// - UDP :27190 for low-latency 4:1 IMA-ADPCM voice audio running 100% off @MainActor
 @MainActor
 final class VoiceBridgeClient: ObservableObject {
     @Published private(set) var bridgeConnected = false
@@ -19,7 +333,11 @@ final class VoiceBridgeClient: ObservableObject {
 
     var onVoiceAudioActiveChanged: ((Bool) -> Void)?
 
-    private let networkQueue = DispatchQueue(label: "com.droidcast.voicebridge.net")
+    private let networkQueue = DispatchQueue(label: "com.droidcast.voicebridge.net", qos: .userInteractive)
+    private let jitterBuffer = DownlinkJitterBuffer()
+    private let audioController: VoiceAudioEngineController
+    private let udpTransport: VoiceUDPTransport
+
     private var browser: NWBrowser?
     private var connection: NWConnection?
     private var reconnectTask: Task<Void, Never>?
@@ -29,11 +347,7 @@ final class VoiceBridgeClient: ObservableObject {
     private var userSuppressedAudio = false
     private var isStartingVoiceAudio = false
 
-    private let audioController = VoiceAudioEngineController()
-
     private enum FrameType: UInt8 {
-        case downlink = 0x01
-        case uplink = 0x02
         case status = 0x03
         case command = 0x04
     }
@@ -47,9 +361,21 @@ final class VoiceBridgeClient: ObservableObject {
     }
 
     init() {
-        audioController.onCapturedPCM = { [weak self] data, isWideband in
+        let jb = self.jitterBuffer
+        let netQ = self.networkQueue
+        self.audioController = VoiceAudioEngineController(jitterBuffer: jb)
+        self.udpTransport = VoiceUDPTransport(queue: netQ, jitterBuffer: jb)
+
+        // Direct off-MainActor uplink path: mic capture -> ADPCM -> UDP send
+        self.audioController.onCapturedSamples = { [weak udp = self.udpTransport] samples, isWideband in
+            udp?.sendUplinkSamples(samples, isWideband: isWideband)
+        }
+
+        // Only hop to MainActor when first audio packet arrives while inactive
+        self.udpTransport.onAudioPacketWhileInactive = { [weak self] sampleRate in
             Task { @MainActor in
-                self?.sendUplinkPCM(data, isWideband: isWideband)
+                guard let self, !self.isVoiceSessionActive, !self.isStartingVoiceAudio, !self.userSuppressedAudio else { return }
+                self.startVoiceAudio(sampleRate: sampleRate)
             }
         }
     }
@@ -68,6 +394,7 @@ final class VoiceBridgeClient: ObservableObject {
         browser = nil
         connection?.cancel()
         connection = nil
+        udpTransport.stop()
         stopVoiceAudio()
         bridgeConnected = false
         btConnected = false
@@ -94,6 +421,7 @@ final class VoiceBridgeClient: ObservableObject {
     func toggleMicMute() {
         isMicMuted.toggle()
         audioController.setMicMuted(isMicMuted)
+        udpTransport.setMicMuted(isMicMuted)
     }
 
     func toggleVoiceSession() {
@@ -107,7 +435,7 @@ final class VoiceBridgeClient: ObservableObject {
         }
     }
 
-    // MARK: - Bonjour & TCP
+    // MARK: - Bonjour & TCP Control
 
     private func startBrowsing() {
         browser?.cancel()
@@ -184,6 +512,7 @@ final class VoiceBridgeClient: ObservableObject {
                 case .ready:
                     self.bridgeConnected = true
                     self.rxBuffer.removeAll(keepingCapacity: true)
+                    self.udpTransport.start(host: host)
                     self.sendCommand(0x03) // query initial status
                     self.receiveLoop(on: conn)
                 case .failed, .cancelled:
@@ -199,6 +528,7 @@ final class VoiceBridgeClient: ObservableObject {
     private func handleDisconnect(conn: NWConnection) {
         guard connection === conn else { return }
         connection = nil
+        udpTransport.stop()
         bridgeConnected = false
         btConnected = false
         audioSampleRate = 0
@@ -220,7 +550,7 @@ final class VoiceBridgeClient: ObservableObject {
     }
 
     private func receiveLoop(on conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
             Task { @MainActor in
                 guard let self, self.connection === conn else { return }
                 if let data, !data.isEmpty {
@@ -236,8 +566,6 @@ final class VoiceBridgeClient: ObservableObject {
             }
         }
     }
-
-    // MARK: - Binary Framing (0xAA 0x55)
 
     private func processBuffer() {
         while rxBuffer.count >= 7 {
@@ -271,7 +599,27 @@ final class VoiceBridgeClient: ObservableObject {
 
             guard csum == expected else { continue }
 
-            handleFrame(type: fType, flags: fFlags, payload: Data(payloadBytes))
+            if FrameType(rawValue: fType) == .status {
+                if let status = try? JSONDecoder().decode(StatusPayload.self, from: Data(payloadBytes)) {
+                    btConnected = status.bt != 0
+                    callActive = status.call != 0
+                    callSetupState = status.setup
+                    callerNumber = status.num
+
+                    let newRate: Double = status.audio == 2 ? 16_000 : (status.audio == 1 ? 8_000 : 0)
+                    if newRate != audioSampleRate {
+                        audioSampleRate = newRate
+                        if newRate > 0 {
+                            if !userSuppressedAudio {
+                                startVoiceAudio(sampleRate: newRate)
+                            }
+                        } else {
+                            userSuppressedAudio = false
+                            stopVoiceAudio()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -284,68 +632,17 @@ final class VoiceBridgeClient: ObservableObject {
         return nil
     }
 
-    private func handleFrame(type: UInt8, flags: UInt8, payload: Data) {
-        switch FrameType(rawValue: type) {
-        case .downlink:
-            let sampleRate: Double = (flags & 0x01) != 0 ? 16_000 : 8_000
-            if !isVoiceSessionActive && !userSuppressedAudio {
-                startVoiceAudio(sampleRate: sampleRate)
-            }
-            if isVoiceSessionActive {
-                audioController.enqueueDownlinkPCM(payload, sampleRate: sampleRate)
-            }
-
-        case .status:
-            if let status = try? JSONDecoder().decode(StatusPayload.self, from: payload) {
-                btConnected = status.bt != 0
-                callActive = status.call != 0
-                callSetupState = status.setup
-                callerNumber = status.num
-
-                let newRate: Double = status.audio == 2 ? 16_000 : (status.audio == 1 ? 8_000 : 0)
-                if newRate != audioSampleRate {
-                    audioSampleRate = newRate
-                    if newRate > 0 {
-                        if !userSuppressedAudio {
-                            startVoiceAudio(sampleRate: newRate)
-                        }
-                    } else {
-                        userSuppressedAudio = false
-                        stopVoiceAudio()
-                    }
-                }
-            }
-
-        default:
-            break
-        }
-    }
-
     private func sendCommand(_ code: UInt8) {
-        sendFrame(type: .command, flags: 0, payload: Data([code]))
-    }
-
-    private func sendUplinkPCM(_ data: Data, isWideband: Bool) {
-        guard bridgeConnected, isVoiceSessionActive, !isMicMuted else { return }
-        sendFrame(type: .uplink, flags: isWideband ? 0x01 : 0x00, payload: data)
-    }
-
-    private func sendFrame(type: FrameType, flags: UInt8, payload: Data) {
-        guard let conn = connection, payload.count <= 2048 else { return }
-        let lenLo = UInt8(payload.count & 0xFF)
-        let lenHi = UInt8((payload.count >> 8) & 0xFF)
-        var csum = type.rawValue ^ flags ^ lenLo ^ lenHi
-        for b in payload {
-            csum ^= b
-        }
-        var frame = Data([0xAA, 0x55, type.rawValue, flags, lenLo, lenHi])
-        frame.append(payload)
-        frame.append(csum)
-
+        guard let conn = connection else { return }
+        let payload = [code]
+        let lenLo: UInt8 = 1
+        let lenHi: UInt8 = 0
+        let csum = FrameType.command.rawValue ^ 0 ^ lenLo ^ lenHi ^ code
+        let frame = Data([0xAA, 0x55, FrameType.command.rawValue, 0, lenLo, lenHi] + payload + [csum])
         conn.send(content: frame, completion: .contentProcessed { _ in })
     }
 
-    // MARK: - Voice Audio Control
+    // MARK: - Voice Audio Lifecycle
 
     private func startVoiceAudio(sampleRate: Double) {
         guard !isVoiceSessionActive, !isStartingVoiceAudio else {
@@ -364,13 +661,16 @@ final class VoiceBridgeClient: ObservableObject {
                 }
                 self.onVoiceAudioActiveChanged?(true)
                 self.audioController.setMicMuted(self.isMicMuted)
+                self.udpTransport.setMicMuted(self.isMicMuted)
                 self.audioController.start(targetSampleRate: sampleRate) { [weak self] ok in
                     Task { @MainActor in
                         guard let self else { return }
                         self.isStartingVoiceAudio = false
                         if ok && self.isRunning && !self.userSuppressedAudio {
                             self.isVoiceSessionActive = true
+                            self.udpTransport.setVoiceActive(true)
                         } else {
+                            self.udpTransport.setVoiceActive(false)
                             self.audioController.stop()
                             self.onVoiceAudioActiveChanged?(false)
                         }
@@ -384,6 +684,7 @@ final class VoiceBridgeClient: ObservableObject {
         let wasActive = isVoiceSessionActive || isStartingVoiceAudio
         isStartingVoiceAudio = false
         isVoiceSessionActive = false
+        udpTransport.setVoiceActive(false)
         audioController.stop()
         if wasActive {
             onVoiceAudioActiveChanged?(false)
@@ -391,8 +692,8 @@ final class VoiceBridgeClient: ObservableObject {
     }
 }
 
-/// Lock-protected continuous Float ring buffer with linear resampling across packet boundaries.
-/// Eliminates per-packet AVAudioConverter edge clicks and absorbs Wi-Fi/BT jitter smoothly.
+/// Lock-protected continuous Float ring buffer tuned for ESP32 Wi-Fi+BT coexistence spikes.
+/// Uses 140ms pre-buffering, soft underrun tolerance, and continuous linear resampling.
 private final class DownlinkJitterBuffer {
     private var lock = os_unfair_lock_s()
     private var ring: [Float]
@@ -402,17 +703,18 @@ private final class DownlinkJitterBuffer {
 
     private var outRate: Double = 48_000
     private var isPrimed = false
+    private var emptyCallbacks = 0
     private var lastSample: Float = 0
     private var resamplePhase: Double = 0
     private var prevInSample: Float = 0
     private var hasPrevInSample = false
 
-    private var startThreshold: Int { Int(outRate * 0.08) }     // ~80ms pre-buffer
-    private var reprimeThreshold: Int { Int(outRate * 0.06) }   // ~60ms after underrun
-    private var maxCapacityFrames: Int { Int(outRate * 0.22) }  // ~220ms cap
-    private var trimTargetFrames: Int { Int(outRate * 0.10) }   // trim oldest down to ~100ms
+    private var startThreshold: Int { Int(outRate * 0.14) }     // ~140ms pre-buffer
+    private var reprimeThreshold: Int { Int(outRate * 0.10) }   // ~100ms after sustained underrun
+    private var maxCapacityFrames: Int { Int(outRate * 0.34) }  // ~340ms cap
+    private var trimTargetFrames: Int { Int(outRate * 0.16) }   // trim oldest down to ~160ms
 
-    init(capacity: Int = 20_480) {
+    init(capacity: Int = 32_768) {
         self.ring = [Float](repeating: 0, count: capacity)
     }
 
@@ -423,6 +725,7 @@ private final class DownlinkJitterBuffer {
         writeIdx = 0
         count = 0
         isPrimed = false
+        emptyCallbacks = 0
         lastSample = 0
         resamplePhase = 0
         prevInSample = 0
@@ -430,18 +733,9 @@ private final class DownlinkJitterBuffer {
         os_unfair_lock_unlock(&lock)
     }
 
-    func pushPCM16LE(_ data: Data, inputSampleRate: Double) {
-        let sampleCount = data.count / 2
+    func pushFloatSamples(_ samples: [Float], inputSampleRate: Double) {
+        let sampleCount = samples.count
         guard sampleCount > 0, inputSampleRate > 0 else { return }
-
-        var samples = [Float](repeating: 0, count: sampleCount)
-        data.withUnsafeBytes { raw in
-            let ptr = raw.bindMemory(to: Int16.self)
-            let scale: Float = 1.0 / 32768.0
-            for i in 0..<sampleCount {
-                samples[i] = Float(Int16(littleEndian: ptr[i])) * scale
-            }
-        }
 
         os_unfair_lock_lock(&lock)
         let step = inputSampleRate / outRate
@@ -452,7 +746,6 @@ private final class DownlinkJitterBuffer {
             hasPrevInSample = true
         }
 
-        // Resample continuously across packet boundaries using linear interpolation
         var pos = resamplePhase
         let totalIn = Double(sampleCount)
         while pos < totalIn {
@@ -485,7 +778,6 @@ private final class DownlinkJitterBuffer {
         resamplePhase = pos - totalIn
         prevInSample = samples[sampleCount - 1]
 
-        // Trim oldest samples gently if network burst exceeds 220ms cap
         if count > maxCapacityFrames {
             let dropCount = count - trimTargetFrames
             readIdx = (readIdx + dropCount) % cap
@@ -494,6 +786,7 @@ private final class DownlinkJitterBuffer {
 
         if !isPrimed && count >= startThreshold {
             isPrimed = true
+            emptyCallbacks = 0
         }
         os_unfair_lock_unlock(&lock)
     }
@@ -502,15 +795,15 @@ private final class DownlinkJitterBuffer {
         os_unfair_lock_lock(&lock)
         let cap = ring.count
         if !isPrimed {
-            // Smooth decay toward zero while priming to avoid pops
             var s = lastSample
             for i in 0..<frameCount {
-                s *= 0.92
+                s *= 0.94
                 dst[i] = s
             }
             lastSample = s
             if count >= reprimeThreshold {
                 isPrimed = true
+                emptyCallbacks = 0
             }
             os_unfair_lock_unlock(&lock)
             return
@@ -524,6 +817,7 @@ private final class DownlinkJitterBuffer {
             }
             count -= frameCount
             lastSample = dst[frameCount - 1]
+            emptyCallbacks = 0
         } else {
             let avail = count
             for i in 0..<avail {
@@ -533,30 +827,39 @@ private final class DownlinkJitterBuffer {
             }
             var s = avail > 0 ? dst[avail - 1] : lastSample
             for i in avail..<frameCount {
-                s *= 0.92
+                s *= 0.94
                 dst[i] = s
             }
             lastSample = s
             count = 0
-            isPrimed = false
+            emptyCallbacks += 1
+            // Soft underrun tolerance: only re-prime after >2 consecutive empty callbacks (~40ms)
+            if emptyCallbacks > 2 {
+                isPrimed = false
+                emptyCallbacks = 0
+            }
         }
         os_unfair_lock_unlock(&lock)
     }
 }
 
 /// Full-duplex AVAudioEngine with hardware VoiceProcessingIO (AEC + AGC + NS)
-/// using a continuous AVAudioSourceNode jitter buffer for click-free HFP playback.
+/// using a continuous AVAudioSourceNode jitter buffer and 20ms uplink sample batching.
 private final class VoiceAudioEngineController {
-    var onCapturedPCM: ((Data, Bool) -> Void)?
+    var onCapturedSamples: (([Int16], Bool) -> Void)?
 
     private let queue = DispatchQueue(label: "com.droidcast.voice.audio", qos: .userInteractive)
-    private let jitterBuffer = DownlinkJitterBuffer()
+    private let jitterBuffer: DownlinkJitterBuffer
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private var targetRate: Double = 16_000
     private var micMuted = false
     private var uplinkConverter: AVAudioConverter?
-    private var uplinkStaging: [UInt8] = []
+    private var uplinkStaging: [Int16] = []
+
+    init(jitterBuffer: DownlinkJitterBuffer) {
+        self.jitterBuffer = jitterBuffer
+    }
 
     func setMicMuted(_ muted: Bool) {
         queue.async { [weak self] in
@@ -592,10 +895,6 @@ private final class VoiceAudioEngineController {
         }
     }
 
-    func enqueueDownlinkPCM(_ data: Data, sampleRate: Double) {
-        jitterBuffer.pushPCM16LE(data, inputSampleRate: sampleRate)
-    }
-
     private func startLocked(targetSampleRate: Double) -> Bool {
         stopLocked()
         self.targetRate = targetSampleRate
@@ -627,7 +926,6 @@ private final class VoiceAudioEngineController {
                 if let firstBuf = abl.first, let mData = firstBuf.mData {
                     let dst = mData.assumingMemoryBound(to: Float.self)
                     jb.pullFrames(into: dst, frameCount: frames)
-                    // Mirror mono buffer if system ever provides extra channels
                     for idx in 1..<abl.count {
                         if let extraData = abl[idx].mData {
                             memcpy(extraData, dst, frames * MemoryLayout<Float>.size)
@@ -694,16 +992,16 @@ private final class VoiceAudioEngineController {
             }
             guard convErr == nil, outBuf.frameLength > 0, let ch = outBuf.int16ChannelData?[0] else { return }
 
-            let totalBytes = Int(outBuf.frameLength) * 2
-            let rawPtr = UnsafeRawBufferPointer(start: ch, count: totalBytes)
-            self.uplinkStaging.append(contentsOf: rawPtr)
+            let count = Int(outBuf.frameLength)
+            let bufPtr = UnsafeBufferPointer(start: ch, count: count)
+            self.uplinkStaging.append(contentsOf: bufPtr)
 
-            // Batch uplink into clean 30ms frames (960B @ 16kHz, 480B @ 8kHz)
-            let chunkBytes = rate > 12_000 ? 960 : 480
-            while self.uplinkStaging.count >= chunkBytes {
-                let slice = Data(self.uplinkStaging[0..<chunkBytes])
-                self.uplinkStaging.removeFirst(chunkBytes)
-                self.onCapturedPCM?(slice, rate > 12_000)
+            // Batch uplink into clean 20ms frames (320 samples @ 16kHz, 160 @ 8kHz)
+            let chunkSamples = rate > 12_000 ? 320 : 160
+            while self.uplinkStaging.count >= chunkSamples {
+                let slice = Array(self.uplinkStaging[0..<chunkSamples])
+                self.uplinkStaging.removeFirst(chunkSamples)
+                self.onCapturedSamples?(slice, rate > 12_000)
             }
         }
     }
