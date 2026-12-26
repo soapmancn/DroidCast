@@ -135,6 +135,7 @@ static void bt_hf_incoming_cb(const uint8_t *buf, uint32_t len) {
         }
         xRingbufferSend(s_downlink_rb, buf, len, 0);
     }
+    esp_hf_client_outgoing_data_ready();
 }
 
 static uint32_t bt_hf_outgoing_cb(uint8_t *buf, uint32_t len) {
@@ -369,6 +370,9 @@ static void uart_rx_task(void *arg) {
                                 flush_ringbuffer(s_uplink_rb);
                             }
                             xRingbufferSend(s_uplink_rb, f_payload, f_len, 0);
+                            if (s_audio_state > 0) {
+                                esp_hf_client_outgoing_data_ready();
+                            }
                         } else if (f_type == FRAME_TYPE_COMMAND) {
                             handle_command(f_payload, f_len);
                         }

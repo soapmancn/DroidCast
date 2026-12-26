@@ -78,9 +78,8 @@ final class RemoteControlViewModel: ObservableObject {
         }
         voiceBridge.onVoiceAudioActiveChanged = { [weak self] active in
             guard let self else { return }
-            if active {
-                self.audioPlayer.stop()
-            } else if self.lastEnableAudio {
+            self.audioPlayer.setSuspended(active)
+            if !active && self.lastEnableAudio {
                 self.audioPlayer.setMuted(self.isMuted)
                 self.audioPlayer.start()
             }
@@ -294,6 +293,7 @@ final class RemoteControlViewModel: ObservableObject {
         controlContinuation = nil
         controlSenderTask?.cancel()
         controlSenderTask = nil
+        audioPlayer.setSuspended(false)
         audioPlayer.stop()
         voiceBridge.stop()
         currentFPS = 0

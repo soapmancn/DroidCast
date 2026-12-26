@@ -11,10 +11,25 @@ final class PCMAudioPlayer {
     private var isStarted = false
     private var pendingBuffers = 0
     private var muted = false
+    private var suspended = false
 
     func start() {
         queue.async { [weak self] in
-            self?.startEngineIfNeeded()
+            guard let self, !self.suspended else { return }
+            self.startEngineIfNeeded()
+        }
+    }
+
+    func setSuspended(_ isSuspended: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.suspended = isSuspended
+            if isSuspended {
+                self.playerNode.stop()
+                self.engine.stop()
+                self.pendingBuffers = 0
+                self.isStarted = false
+            }
         }
     }
 
@@ -28,7 +43,7 @@ final class PCMAudioPlayer {
 
     func enqueuePCM16(_ data: Data) {
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.suspended else { return }
             if !self.isStarted {
                 self.startEngineIfNeeded()
             }
@@ -75,7 +90,7 @@ final class PCMAudioPlayer {
 
     func restartIfNeeded() {
         queue.async { [weak self] in
-            guard let self, self.isStarted else { return }
+            guard let self, !self.suspended, self.isStarted else { return }
             if !self.engine.isRunning {
                 try? AVAudioSession.sharedInstance().setActive(true)
                 try? self.engine.start()

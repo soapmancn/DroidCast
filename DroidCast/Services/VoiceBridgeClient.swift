@@ -27,6 +27,7 @@ final class VoiceBridgeClient: ObservableObject {
     private var resolvedEndpoint: (host: String, port: UInt16)?
     private var rxBuffer: [UInt8] = []
     private var userSuppressedAudio = false
+    private var isStartingVoiceAudio = false
 
     private let audioController = VoiceAudioEngineController()
 
@@ -347,26 +348,41 @@ final class VoiceBridgeClient: ObservableObject {
     // MARK: - Voice Audio Control
 
     private func startVoiceAudio(sampleRate: Double) {
-        guard !isVoiceSessionActive else {
-            audioController.updateTargetSampleRate(sampleRate)
+        guard !isVoiceSessionActive, !isStartingVoiceAudio else {
+            if isVoiceSessionActive {
+                audioController.updateTargetSampleRate(sampleRate)
+            }
             return
         }
+        isStartingVoiceAudio = true
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             Task { @MainActor in
-                guard let self, granted else { return }
+                guard let self else { return }
+                guard granted, self.isRunning, !self.userSuppressedAudio else {
+                    self.isStartingVoiceAudio = false
+                    return
+                }
                 self.onVoiceAudioActiveChanged?(true)
                 self.audioController.setMicMuted(self.isMicMuted)
-                if self.audioController.start(targetSampleRate: sampleRate) {
-                    self.isVoiceSessionActive = true
-                } else {
-                    self.onVoiceAudioActiveChanged?(false)
+                self.audioController.start(targetSampleRate: sampleRate) { [weak self] ok in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.isStartingVoiceAudio = false
+                        if ok && self.isRunning && !self.userSuppressedAudio {
+                            self.isVoiceSessionActive = true
+                        } else {
+                            self.audioController.stop()
+                            self.onVoiceAudioActiveChanged?(false)
+                        }
+                    }
                 }
             }
         }
     }
 
     private func stopVoiceAudio() {
-        let wasActive = isVoiceSessionActive
+        let wasActive = isVoiceSessionActive || isStartingVoiceAudio
+        isStartingVoiceAudio = false
         isVoiceSessionActive = false
         audioController.stop()
         if wasActive {
@@ -407,12 +423,14 @@ private final class VoiceAudioEngineController {
         }
     }
 
-    func start(targetSampleRate: Double) -> Bool {
-        var started = false
-        queue.sync {
-            started = startLocked(targetSampleRate: targetSampleRate)
+    func start(targetSampleRate: Double, completion: @escaping (Bool) -> Void) {
+        queue.async { [weak self] in
+            guard let self else {
+                completion(false)
+                return
+            }
+            completion(self.startLocked(targetSampleRate: targetSampleRate))
         }
-        return started
     }
 
     func stop() {
@@ -504,6 +522,7 @@ private final class VoiceAudioEngineController {
             }
             let outFmt = AVAudioFormat(standardFormatWithSampleRate: hwInFormat.sampleRate, channels: 1)!
             eng.connect(player, to: eng.mainMixerNode, format: outFmt)
+            eng.connect(eng.mainMixerNode, to: eng.outputNode, format: nil)
 
             input.installTap(onBus: 0, bufferSize: 1024, format: hwInFormat) { [weak self] buffer, _ in
                 self?.handleMicBuffer(buffer)
