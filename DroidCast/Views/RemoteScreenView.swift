@@ -106,10 +106,12 @@ struct RemoteScreenView: View {
             }
         ]
         if viewModel.voiceBridge.bridgeConnected {
+            let isUSB = viewModel.voiceBridge.bridgeMode == .usb
+            let active = viewModel.voiceBridge.isVoiceSessionActive
             items.append(.init(
                 id: "voice",
-                icon: viewModel.voiceBridge.isVoiceSessionActive ? "phone.down.fill" : "phone.fill",
-                label: viewModel.voiceBridge.isVoiceSessionActive ? "关通话" : "通话"
+                icon: isUSB ? "headphones" : (active ? "phone.down.fill" : "phone.fill"),
+                label: isUSB ? (active ? "关耳麦" : "耳麦") : (active ? "关通话" : "通话")
             ) {
                 viewModel.voiceBridge.toggleVoiceSession()
             })
@@ -334,18 +336,26 @@ private struct VoiceCallBarButton: View {
     @ObservedObject var voiceBridge: VoiceBridgeClient
 
     var body: some View {
+        let isUSB = voiceBridge.bridgeMode == .usb
+        let active = voiceBridge.isVoiceSessionActive
+        let ready = isUSB ? voiceBridge.usbMounted : voiceBridge.btConnected
+        let icon = isUSB ? "headphones" : (active ? "phone.down.fill" : "phone.fill")
+        let label = isUSB
+            ? (active ? "耳麦中" : (ready ? "耳麦" : "未插USB"))
+            : (active ? "通话中" : "通话")
+
         Button {
             voiceBridge.toggleVoiceSession()
         } label: {
             VStack(spacing: 4) {
-                Image(systemName: voiceBridge.isVoiceSessionActive ? "phone.down.fill" : "phone.fill")
+                Image(systemName: icon)
                     .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(
-                        voiceBridge.isVoiceSessionActive
+                        active
                             ? LiquidGlassPalette.emerald
-                            : (voiceBridge.btConnected ? LiquidGlassPalette.accentCyan : .white.opacity(0.45))
+                            : (ready ? LiquidGlassPalette.accentCyan : .white.opacity(0.45))
                     )
-                Text(voiceBridge.isVoiceSessionActive ? "通话中" : "通话")
+                Text(label)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.white)
             }

@@ -152,6 +152,7 @@ private final class VoiceUDPTransport {
     private var active = false
     private var micMuted = false
     private var isVoiceActive = false
+    private var isUSBMode = false
 
     private static let udpPort: UInt16 = 27190
     private static let typeDownlink: UInt8 = 0x01
@@ -163,6 +164,12 @@ private final class VoiceUDPTransport {
     init(queue: DispatchQueue, jitterBuffer: DownlinkJitterBuffer) {
         self.queue = queue
         self.jitterBuffer = jitterBuffer
+    }
+
+    func setUSBMode(_ isUSB: Bool) {
+        queue.async { [weak self] in
+            self?.isUSBMode = isUSB
+        }
     }
 
     func setMicMuted(_ muted: Bool) {
@@ -214,14 +221,15 @@ private final class VoiceUDPTransport {
         }
     }
 
-    func sendUplinkSamples(_ samples: [Int16], isWideband: Bool) {
+    func sendUplinkSamples(_ samples: [Int16], sampleRate: Double) {
         queue.async { [weak self] in
             guard let self, self.isVoiceActive, !self.micMuted, let tcp = self.tcpConnection else { return }
             let encoded = self.adpcm.encode(pcm16LE: samples)
             guard !encoded.isEmpty, encoded.count <= 2048 else { return }
 
             let fType: UInt8 = Self.typeUplink
-            let fFlags: UInt8 = 0x02 | (isWideband ? 0x01 : 0x00) // bit1=ADPCM, bit0=16kHz
+            let rateFlag: UInt8 = sampleRate >= 40_000 ? 0x04 : (sampleRate >= 12_000 ? 0x01 : 0x00)
+            let fFlags: UInt8 = 0x02 | rateFlag // bit1=ADPCM, bit0=16kHz, bit2=48kHz
             let lenLo = UInt8(encoded.count & 0xFF)
             let lenHi = UInt8((encoded.count >> 8) & 0xFF)
 
@@ -331,9 +339,11 @@ private final class VoiceUDPTransport {
             hasRxSeq = true
             lastRxSeq = seq
 
-            let sampleRate: Double = (flags & 0x01) != 0 ? 16_000 : 8_000
+            let sampleRate: Double = (flags & 0x02) != 0 ? 48_000 : ((flags & 0x01) != 0 ? 16_000 : 8_000)
             if !isVoiceActive {
-                onAudioPacketWhileInactive?(sampleRate)
+                if !isUSBMode {
+                    onAudioPacketWhileInactive?(sampleRate)
+                }
                 return
             }
 
@@ -351,8 +361,17 @@ private final class VoiceUDPTransport {
 /// - UDP :27190 for low-latency 4:1 IMA-ADPCM voice audio running 100% off @MainActor
 @MainActor
 final class VoiceBridgeClient: ObservableObject {
+    enum BridgeMode: String {
+        case bluetooth = "bt"
+        case usb = "usb"
+    }
+
     @Published private(set) var bridgeConnected = false
+    @Published private(set) var bridgeMode: BridgeMode = .bluetooth
     @Published private(set) var btConnected = false
+    @Published private(set) var usbMounted = false
+    @Published private(set) var usbMicActive = false
+    @Published private(set) var usbSpkActive = false
     @Published private(set) var audioSampleRate: Double = 0
     @Published private(set) var callActive = false
     /// 0 = idle, 1 = incoming, 2 = outgoing dialing, 3 = alerting
@@ -371,11 +390,13 @@ final class VoiceBridgeClient: ObservableObject {
     private var browser: NWBrowser?
     private var connection: NWConnection?
     private var reconnectTask: Task<Void, Never>?
+    private var usbAutoStopTask: Task<Void, Never>?
     private var isRunning = false
     private var resolvedEndpoint: (host: String, port: UInt16)?
     private var rxBuffer: [UInt8] = []
     private var reconnectFailures = 0
     private var userSuppressedAudio = false
+    private var manualPinActive = false
     private var isStartingVoiceAudio = false
 
     private enum FrameType: UInt8 {
@@ -389,6 +410,10 @@ final class VoiceBridgeClient: ObservableObject {
         let call: Int
         let setup: Int
         let num: String
+        let mode: String?
+        let usb: Int?
+        let spk: Int?
+        let mic: Int?
     }
 
     init() {
@@ -397,9 +422,9 @@ final class VoiceBridgeClient: ObservableObject {
         self.audioController = VoiceAudioEngineController(jitterBuffer: jb)
         self.udpTransport = VoiceUDPTransport(queue: netQ, jitterBuffer: jb)
 
-        // Direct off-MainActor uplink path: mic capture -> ADPCM -> UDP send
-        self.audioController.onCapturedSamples = { [weak udp = self.udpTransport] samples, isWideband in
-            udp?.sendUplinkSamples(samples, isWideband: isWideband)
+        // Direct off-MainActor uplink path: mic capture -> ADPCM -> TCP send
+        self.audioController.onCapturedSamples = { [weak udp = self.udpTransport] samples, sampleRate in
+            udp?.sendUplinkSamples(samples, sampleRate: sampleRate)
         }
 
         // Only hop to MainActor when first audio packet arrives while inactive
@@ -421,20 +446,28 @@ final class VoiceBridgeClient: ObservableObject {
         isRunning = false
         reconnectTask?.cancel()
         reconnectTask = nil
+        usbAutoStopTask?.cancel()
+        usbAutoStopTask = nil
         browser?.cancel()
         browser = nil
         connection?.cancel()
         connection = nil
         udpTransport.setTCPConnection(nil)
+        udpTransport.setUSBMode(false)
         udpTransport.stop()
         stopVoiceAudio()
         bridgeConnected = false
+        bridgeMode = .bluetooth
         btConnected = false
+        usbMounted = false
+        usbMicActive = false
+        usbSpkActive = false
         audioSampleRate = 0
         callActive = false
         callSetupState = 0
         callerNumber = ""
         userSuppressedAudio = false
+        manualPinActive = false
     }
 
     func answerCall() {
@@ -458,11 +491,17 @@ final class VoiceBridgeClient: ObservableObject {
 
     func toggleVoiceSession() {
         if isVoiceSessionActive {
-            userSuppressedAudio = true
+            manualPinActive = false
+            usbAutoStopTask?.cancel()
+            usbAutoStopTask = nil
+            userSuppressedAudio = (bridgeMode == .usb) ? usbMicActive : (audioSampleRate > 0)
             stopVoiceAudio()
         } else {
             userSuppressedAudio = false
-            let rate = audioSampleRate > 0 ? audioSampleRate : 16_000
+            usbAutoStopTask?.cancel()
+            usbAutoStopTask = nil
+            manualPinActive = (bridgeMode == .usb)
+            let rate = (bridgeMode == .usb) ? 48_000 : (audioSampleRate > 0 ? audioSampleRate : 16_000)
             startVoiceAudio(sampleRate: rate)
         }
     }
@@ -475,8 +514,14 @@ final class VoiceBridgeClient: ObservableObject {
         params.includePeerToPeer = true
         let newBrowser = NWBrowser(for: .bonjour(type: "_droidcast-voice._tcp", domain: "local."), using: params)
         newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let first = results.first else { return }
-            let ep = first.endpoint
+            guard !results.isEmpty else { return }
+            let preferred = results.first { result in
+                if case let .service(name, _, _, _) = result.endpoint {
+                    return name.localizedCaseInsensitiveContains("usb")
+                }
+                return false
+            } ?? results.first!
+            let ep = preferred.endpoint
             Task { @MainActor in
                 guard let self, self.isRunning, self.connection == nil else { return }
                 self.resolveAndConnect(endpoint: ep)
@@ -569,12 +614,20 @@ final class VoiceBridgeClient: ObservableObject {
         guard connection === conn else { return }
         connection = nil
         udpTransport.setTCPConnection(nil)
+        udpTransport.setUSBMode(false)
         udpTransport.stop()
+        usbAutoStopTask?.cancel()
+        usbAutoStopTask = nil
         bridgeConnected = false
+        bridgeMode = .bluetooth
         btConnected = false
+        usbMounted = false
+        usbMicActive = false
+        usbSpkActive = false
         audioSampleRate = 0
         callActive = false
         callSetupState = 0
+        manualPinActive = false
         stopVoiceAudio()
 
         guard isRunning else { return }
@@ -644,14 +697,48 @@ final class VoiceBridgeClient: ObservableObject {
 
             if FrameType(rawValue: fType) == .status {
                 if let status = try? JSONDecoder().decode(StatusPayload.self, from: Data(payloadBytes)) {
+                    let mode: BridgeMode = (status.mode == "usb") ? .usb : .bluetooth
+                    bridgeMode = mode
+                    udpTransport.setUSBMode(mode == .usb)
+
                     btConnected = status.bt != 0
+                    usbMounted = (status.usb ?? status.bt) != 0
+                    usbMicActive = (status.mic ?? 0) != 0
+                    usbSpkActive = (status.spk ?? 0) != 0
                     callActive = status.call != 0
                     callSetupState = status.setup
                     callerNumber = status.num
 
-                    let newRate: Double = status.audio == 2 ? 16_000 : (status.audio == 1 ? 8_000 : 0)
-                    if newRate != audioSampleRate {
-                        audioSampleRate = newRate
+                    let newRate: Double
+                    switch status.audio {
+                    case 3: newRate = 48_000
+                    case 2: newRate = 16_000
+                    case 1: newRate = 8_000
+                    default: newRate = 0
+                    }
+                    audioSampleRate = newRate
+
+                    if mode == .usb {
+                        if usbMicActive || newRate > 0 {
+                            usbAutoStopTask?.cancel()
+                            usbAutoStopTask = nil
+                            if !userSuppressedAudio && !isVoiceSessionActive && !isStartingVoiceAudio {
+                                startVoiceAudio(sampleRate: 48_000)
+                            }
+                        } else {
+                            userSuppressedAudio = false
+                            if isVoiceSessionActive && !manualPinActive && usbAutoStopTask == nil {
+                                usbAutoStopTask = Task { [weak self] in
+                                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                                    guard let self, !Task.isCancelled else { return }
+                                    self.usbAutoStopTask = nil
+                                    if !self.usbMicActive && !self.manualPinActive {
+                                        self.stopVoiceAudio()
+                                    }
+                                }
+                            }
+                        }
+                    } else {
                         if newRate > 0 {
                             if !userSuppressedAudio {
                                 startVoiceAudio(sampleRate: newRate)
@@ -739,6 +826,7 @@ private final class DownlinkJitterBuffer {
     private var count = 0
 
     private var outRate: Double = 48_000
+    private var lowLatency = false
     private var isPrimed = false
     private var emptyCallbacks = 0
     private var lastSample: Float = 0
@@ -746,18 +834,19 @@ private final class DownlinkJitterBuffer {
     private var prevInSample: Float = 0
     private var hasPrevInSample = false
 
-    private var startThreshold: Int { Int(outRate * 0.14) }     // ~140ms pre-buffer
-    private var reprimeThreshold: Int { Int(outRate * 0.10) }   // ~100ms after sustained underrun
-    private var maxCapacityFrames: Int { Int(outRate * 0.34) }  // ~340ms cap
-    private var trimTargetFrames: Int { Int(outRate * 0.16) }   // trim oldest down to ~160ms
+    private var startThreshold: Int { Int(outRate * (lowLatency ? 0.06 : 0.14)) }
+    private var reprimeThreshold: Int { Int(outRate * (lowLatency ? 0.04 : 0.10)) }
+    private var maxCapacityFrames: Int { Int(outRate * (lowLatency ? 0.22 : 0.34)) }
+    private var trimTargetFrames: Int { Int(outRate * (lowLatency ? 0.09 : 0.16)) }
 
     init(capacity: Int = 32_768) {
         self.ring = [Float](repeating: 0, count: capacity)
     }
 
-    func reset(outputSampleRate: Double) {
+    func reset(outputSampleRate: Double, lowLatency: Bool = false) {
         os_unfair_lock_lock(&lock)
         outRate = max(8_000, outputSampleRate)
+        self.lowLatency = lowLatency
         readIdx = 0
         writeIdx = 0
         count = 0
@@ -775,45 +864,60 @@ private final class DownlinkJitterBuffer {
         guard sampleCount > 0, inputSampleRate > 0 else { return }
 
         os_unfair_lock_lock(&lock)
-        let step = inputSampleRate / outRate
         let cap = ring.count
 
-        if !hasPrevInSample {
-            prevInSample = samples[0]
+        if abs(inputSampleRate - outRate) < 1.0 {
+            for s in samples {
+                if count >= cap {
+                    readIdx = (readIdx + 1) % cap
+                    count -= 1
+                }
+                ring[writeIdx] = s
+                writeIdx = (writeIdx + 1) % cap
+                count += 1
+            }
+            prevInSample = samples[sampleCount - 1]
             hasPrevInSample = true
-        }
+        } else {
+            let step = inputSampleRate / outRate
 
-        var pos = resamplePhase
-        let totalIn = Double(sampleCount)
-        while pos < totalIn {
-            let idx = Int(floor(pos))
-            let frac = Float(pos - Double(idx))
-            let s0: Float
-            let s1: Float
-            if idx <= 0 {
-                s0 = prevInSample
-                s1 = samples[0]
-            } else if idx < sampleCount {
-                s0 = samples[idx - 1]
-                s1 = samples[idx]
-            } else {
-                s0 = samples[sampleCount - 1]
-                s1 = samples[sampleCount - 1]
+            if !hasPrevInSample {
+                prevInSample = samples[0]
+                hasPrevInSample = true
             }
-            let outVal = s0 + (s1 - s0) * frac
 
-            if count >= cap {
-                readIdx = (readIdx + 1) % cap
-                count -= 1
+            var pos = resamplePhase
+            let totalIn = Double(sampleCount)
+            while pos < totalIn {
+                let idx = Int(floor(pos))
+                let frac = Float(pos - Double(idx))
+                let s0: Float
+                let s1: Float
+                if idx <= 0 {
+                    s0 = prevInSample
+                    s1 = samples[0]
+                } else if idx < sampleCount {
+                    s0 = samples[idx - 1]
+                    s1 = samples[idx]
+                } else {
+                    s0 = samples[sampleCount - 1]
+                    s1 = samples[sampleCount - 1]
+                }
+                let outVal = s0 + (s1 - s0) * frac
+
+                if count >= cap {
+                    readIdx = (readIdx + 1) % cap
+                    count -= 1
+                }
+                ring[writeIdx] = outVal
+                writeIdx = (writeIdx + 1) % cap
+                count += 1
+                pos += step
             }
-            ring[writeIdx] = outVal
-            writeIdx = (writeIdx + 1) % cap
-            count += 1
-            pos += step
-        }
 
-        resamplePhase = pos - totalIn
-        prevInSample = samples[sampleCount - 1]
+            resamplePhase = pos - totalIn
+            prevInSample = samples[sampleCount - 1]
+        }
 
         if count > maxCapacityFrames {
             let dropCount = count - trimTargetFrames
@@ -883,7 +987,7 @@ private final class DownlinkJitterBuffer {
 /// Full-duplex AVAudioEngine with hardware VoiceProcessingIO (AEC + AGC + NS)
 /// using a continuous AVAudioSourceNode jitter buffer and 20ms uplink sample batching.
 private final class VoiceAudioEngineController {
-    var onCapturedSamples: (([Int16], Bool) -> Void)?
+    var onCapturedSamples: (([Int16], Double) -> Void)?
 
     private let queue = DispatchQueue(label: "com.droidcast.voice.audio", qos: .userInteractive)
     private let jitterBuffer: DownlinkJitterBuffer
@@ -967,7 +1071,7 @@ private final class VoiceAudioEngineController {
             let hwOutRate = eng.outputNode.outputFormat(forBus: 0).sampleRate
             let outRate = hwOutRate > 0 ? hwOutRate : (session.sampleRate > 0 ? session.sampleRate : 48_000)
             let outFmt = AVAudioFormat(standardFormatWithSampleRate: outRate, channels: 1)!
-            jitterBuffer.reset(outputSampleRate: outFmt.sampleRate)
+            jitterBuffer.reset(outputSampleRate: outFmt.sampleRate, lowLatency: targetSampleRate >= 40_000)
 
             let jb = self.jitterBuffer
             let srcNode = AVAudioSourceNode(format: outFmt) { _, _, frameCount, audioBufferList -> OSStatus in
@@ -1105,69 +1209,79 @@ private final class VoiceAudioEngineController {
             self.lastMicCallbackTime = CFAbsoluteTimeGetCurrent()
             guard !self.micMuted else { return }
             let rate = self.targetRate
-            let step = inRate / rate
-            guard step > 0 else { return }
-
-            if !self.hasPrevInSample {
-                self.prevInSample = mono[0]
-                self.hasPrevInSample = true
-            }
-
             let count = mono.count
-            let halfWin = step > 1.5 ? Int(floor(step * 0.5)) : 0
-            var pos = self.resamplePhase
-            let totalIn = Double(count)
 
-            while pos < totalIn {
-                let val: Float
-                if halfWin > 0 {
-                    let center = Int(pos.rounded(.toNearestOrEven))
-                    var sum: Float = 0
-                    var n = 0
-                    for j in (center - halfWin)...(center + halfWin) {
-                        let s: Float
-                        if j < 0 {
-                            s = self.prevInSample
-                        } else if j < count {
-                            s = mono[j]
-                        } else {
-                            s = mono[count - 1]
-                        }
-                        sum += s
-                        n += 1
-                    }
-                    val = n > 0 ? (sum / Float(n)) : 0
-                } else {
-                    let idx = Int(floor(pos))
-                    let frac = Float(pos - Double(idx))
-                    let s0: Float
-                    let s1: Float
-                    if idx <= 0 {
-                        s0 = self.prevInSample
-                        s1 = mono[0]
-                    } else if idx < count {
-                        s0 = mono[idx - 1]
-                        s1 = mono[idx]
-                    } else {
-                        s0 = mono[count - 1]
-                        s1 = mono[count - 1]
-                    }
-                    val = s0 + (s1 - s0) * frac
+            if abs(inRate - rate) < 1.0 {
+                for s in mono {
+                    let scaled = Swift.max(-32767.0, Swift.min(32767.0, s * 32767.0))
+                    self.uplinkStaging.append(Int16(scaled))
                 }
-                let scaled = Swift.max(-32767.0, Swift.min(32767.0, val * 32767.0))
-                self.uplinkStaging.append(Int16(scaled))
-                pos += step
+                self.prevInSample = mono[count - 1]
+                self.hasPrevInSample = true
+            } else {
+                let step = inRate / rate
+                guard step > 0 else { return }
+
+                if !self.hasPrevInSample {
+                    self.prevInSample = mono[0]
+                    self.hasPrevInSample = true
+                }
+
+                let halfWin = step > 1.5 ? Int(floor(step * 0.5)) : 0
+                var pos = self.resamplePhase
+                let totalIn = Double(count)
+
+                while pos < totalIn {
+                    let val: Float
+                    if halfWin > 0 {
+                        let center = Int(pos.rounded(.toNearestOrEven))
+                        var sum: Float = 0
+                        var n = 0
+                        for j in (center - halfWin)...(center + halfWin) {
+                            let s: Float
+                            if j < 0 {
+                                s = self.prevInSample
+                            } else if j < count {
+                                s = mono[j]
+                            } else {
+                                s = mono[count - 1]
+                            }
+                            sum += s
+                            n += 1
+                        }
+                        val = n > 0 ? (sum / Float(n)) : 0
+                    } else {
+                        let idx = Int(floor(pos))
+                        let frac = Float(pos - Double(idx))
+                        let s0: Float
+                        let s1: Float
+                        if idx <= 0 {
+                            s0 = self.prevInSample
+                            s1 = mono[0]
+                        } else if idx < count {
+                            s0 = mono[idx - 1]
+                            s1 = mono[idx]
+                        } else {
+                            s0 = mono[count - 1]
+                            s1 = mono[count - 1]
+                        }
+                        val = s0 + (s1 - s0) * frac
+                    }
+                    let scaled = Swift.max(-32767.0, Swift.min(32767.0, val * 32767.0))
+                    self.uplinkStaging.append(Int16(scaled))
+                    pos += step
+                }
+
+                self.resamplePhase = pos - totalIn
+                self.prevInSample = mono[count - 1]
             }
 
-            self.resamplePhase = pos - totalIn
-            self.prevInSample = mono[count - 1]
-
-            // Batch uplink into clean 40ms frames (640 samples @ 16kHz, 320 @ 8kHz = 25 pkt/s)
-            let chunkSamples = rate > 12_000 ? 640 : 320
+            // Batch uplink into clean frames (20ms @ 48kHz = 960 samples, 40ms @ 16/8kHz = 640/320)
+            let chunkSamples = rate >= 40_000 ? 960 : (rate > 12_000 ? 640 : 320)
             while self.uplinkStaging.count >= chunkSamples {
                 let slice = Array(self.uplinkStaging[0..<chunkSamples])
                 self.uplinkStaging.removeFirst(chunkSamples)
-                self.onCapturedSamples?(slice, rate > 12_000)
+                self.onCapturedSamples?(slice, rate)
             }
         }
     }
