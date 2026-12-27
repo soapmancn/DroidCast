@@ -478,6 +478,7 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
                 s_enc_state.predictor = 0;
                 s_enc_state.step_index = 0;
                 esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+                esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
                 s_status_dirty = true;
                 ESP_LOGI(TAG, "BT HFP disconnected");
             }
@@ -489,6 +490,7 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
                 s_last_audio_state = 2;
                 s_sync_conn_hdl = param->audio_stat.sync_conn_handle;
                 reset_audio_stats();
+                esp_coex_preference_set(ESP_COEX_PREFER_WIFI);
                 esp_hf_client_volume_update(ESP_HF_VOLUME_CONTROL_TARGET_MIC, 15);
                 esp_hf_client_volume_update(ESP_HF_VOLUME_CONTROL_TARGET_SPK, 15);
             } else if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED) {
@@ -496,12 +498,14 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
                 s_last_audio_state = 1;
                 s_sync_conn_hdl = param->audio_stat.sync_conn_handle;
                 reset_audio_stats();
+                esp_coex_preference_set(ESP_COEX_PREFER_WIFI);
                 esp_hf_client_volume_update(ESP_HF_VOLUME_CONTROL_TARGET_MIC, 15);
                 esp_hf_client_volume_update(ESP_HF_VOLUME_CONTROL_TARGET_SPK, 15);
             } else {
                 s_audio_state = 0;
                 s_sync_conn_hdl = 0;
                 s_tone_frames_left = 0;
+                esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
             }
             flush_ringbuffer(s_downlink_rb);
             flush_uplink_buf();
