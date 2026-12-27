@@ -52,8 +52,8 @@ static const char *TAG = "remote-voice";
 #define MAX_PAYLOAD_LEN       2048
 #define RINGBUF_SIZE          16384
 #define UPLINK_BUF_SIZE       16384
-#define MAX_UPLINK_QUEUE      4800  // ~150ms @ 16kHz
-#define TRIM_UPLINK_TARGET    2400  // ~75ms @ 16kHz
+#define MAX_UPLINK_QUEUE      9600  // ~300ms @ 16kHz
+#define TRIM_UPLINK_TARGET    4800  // ~150ms @ 16kHz
 
 // Standard IMA/DVI-ADPCM tables (shared identically with iOS VoiceBridgeClient.swift)
 static const int8_t k_adpcm_index_table[16] = {
@@ -390,7 +390,7 @@ static void bt_hf_incoming_cb(const uint8_t *buf, uint32_t len) {
     }
     // Strict 1:1 SCO clock pull (or 2 to smoothly catch up after a Wi-Fi burst); never flood zeros
     taskENTER_CRITICAL(&s_uplink_mux);
-    s_outgoing_budget = (s_uplink_cnt > 1600) ? 2 : 1;
+    s_outgoing_budget = (s_uplink_cnt > 4800) ? 2 : 1;
     taskEXIT_CRITICAL(&s_uplink_mux);
     esp_hf_client_outgoing_data_ready();
 }
@@ -398,7 +398,7 @@ static void bt_hf_incoming_cb(const uint8_t *buf, uint32_t len) {
 static uint32_t bt_hf_outgoing_cb(uint8_t *buf, uint32_t len) {
     if (!buf || len == 0) return 0;
     s_last_bt_out_len = len;
-    size_t prebuf = (s_audio_state == 2) ? 960 : 480; // ~30ms pre-buffer
+    size_t prebuf = (s_audio_state == 2) ? 3200 : 1600; // ~100ms pre-buffer for Wi-Fi+BT coexistence
 
     taskENTER_CRITICAL(&s_uplink_mux);
     if (s_outgoing_budget <= 0) {
@@ -624,6 +624,7 @@ static void init_wifi(void) {
     strncpy((char *)wifi_config.sta.ssid, WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
     strncpy((char *)wifi_config.sta.password, WIFI_PASS, sizeof(wifi_config.sta.password) - 1);
     wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA_WPA2_PSK;
+    wifi_config.sta.listen_interval = 1;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
@@ -747,13 +748,13 @@ static void udp_rx_task(void *arg) {
 }
 
 static void udp_tx_task(void *arg) {
-    static uint8_t batch[640]; // max 20ms @ 16kHz = 320 samples * 2 bytes
-    static uint8_t udp_pkt[6 + 4 + 320];
+    static uint8_t batch[1280]; // max 40ms @ 16kHz = 640 samples * 2 bytes
+    static uint8_t udp_pkt[6 + 4 + 640];
     size_t batch_len = 0;
 
     while (1) {
         if (s_downlink_rb && s_audio_state > 0 && s_has_udp_peer && s_udp_sock >= 0) {
-            size_t target_bytes = (s_audio_state == 2) ? 640 : 320; // 20ms frame
+            size_t target_bytes = (s_audio_state == 2) ? 1280 : 640; // 40ms frame (25 pkt/s)
             size_t want = (batch_len < target_bytes) ? (target_bytes - batch_len) : 0;
             if (want > 0) {
                 size_t got = 0;
@@ -885,6 +886,7 @@ static void tcp_server_task(void *arg) {
     ESP_LOGI(TAG, "TCP server listening on port %d", TCP_PORT);
 
     static uint8_t f_payload[MAX_PAYLOAD_LEN];
+    static int16_t tcp_decoded_pcm[1024];
     uint8_t rx_buf[512];
 
     while (1) {
@@ -912,7 +914,6 @@ static void tcp_server_task(void *arg) {
         int st = ST_MAGIC_0;
         uint8_t f_type = 0, f_flags = 0, f_csum = 0;
         uint16_t f_len = 0, f_idx = 0;
-        (void)f_flags;
 
         while (1) {
             int n = recv(client, rx_buf, sizeof(rx_buf), 0);
@@ -966,7 +967,23 @@ static void tcp_server_task(void *arg) {
                     case ST_CSUM:
                         if (b == f_csum) {
                             if (f_type == FRAME_TYPE_UPLINK && f_len > 0) {
-                                push_uplink_pcm(f_payload, f_len);
+                                if (f_flags & 0x02) {
+                                    size_t samples = adpcm_decode_block(f_payload, f_len, tcp_decoded_pcm, 1024);
+                                    if (samples > 0) {
+                                        s_stat_ul_udp_rx++;
+                                        int32_t peak = 0;
+                                        for (size_t k = 0; k < samples; k++) {
+                                            int32_t a = abs((int)tcp_decoded_pcm[k]);
+                                            if (a > peak) peak = a;
+                                        }
+                                        if (peak > s_stat_ul_peak) s_stat_ul_peak = peak;
+                                        if (peak > s_stat_ul_peak_max) s_stat_ul_peak_max = peak;
+                                        push_uplink_pcm((const uint8_t *)tcp_decoded_pcm, samples * 2);
+                                    }
+                                } else {
+                                    s_stat_ul_udp_rx++;
+                                    push_uplink_pcm(f_payload, f_len);
+                                }
                             } else if (f_type == FRAME_TYPE_COMMAND) {
                                 handle_command(f_payload, f_len);
                             }
@@ -1030,7 +1047,7 @@ void app_main(void) {
     esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
 
     xTaskCreate(tcp_status_task, "tcp_stat", 3072, NULL, 6, NULL);
-    xTaskCreate(tcp_server_task, "tcp_srv", 4096, NULL, 6, NULL);
+    xTaskCreate(tcp_server_task, "tcp_srv", 6144, NULL, 12, NULL);
     xTaskCreate(udp_tx_task, "udp_tx", 4096, NULL, 12, NULL);
     xTaskCreate(udp_rx_task, "udp_rx", 4096, NULL, 12, NULL);
 

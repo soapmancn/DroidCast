@@ -144,6 +144,7 @@ private final class VoiceUDPTransport {
     private let adpcm = IMAADPCMCodec()
 
     private var connection: NWConnection?
+    private var tcpConnection: NWConnection?
     private var keepaliveTimer: DispatchSourceTimer?
     private var txSeq: UInt16 = 0
     private var lastRxSeq: UInt16 = 0
@@ -194,25 +195,54 @@ private final class VoiceUDPTransport {
         }
     }
 
+    func setTCPConnection(_ conn: NWConnection?) {
+        queue.async { [weak self] in
+            self?.tcpConnection = conn
+        }
+    }
+
+    func sendTCPCommand(_ code: UInt8) {
+        queue.async { [weak self] in
+            guard let self, let tcp = self.tcpConnection else { return }
+            let fType: UInt8 = 0x04
+            let fFlags: UInt8 = 0x00
+            let lenLo: UInt8 = 1
+            let lenHi: UInt8 = 0
+            let csum = fType ^ fFlags ^ lenLo ^ lenHi ^ code
+            let frame = Data([0xAA, 0x55, fType, fFlags, lenLo, lenHi, code, csum])
+            tcp.send(content: frame, completion: .contentProcessed { _ in })
+        }
+    }
+
     func sendUplinkSamples(_ samples: [Int16], isWideband: Bool) {
         queue.async { [weak self] in
-            guard let self, self.active, self.isVoiceActive, !self.micMuted, let conn = self.connection else { return }
+            guard let self, self.isVoiceActive, !self.micMuted, let tcp = self.tcpConnection else { return }
             let encoded = self.adpcm.encode(pcm16LE: samples)
-            guard !encoded.isEmpty else { return }
+            guard !encoded.isEmpty, encoded.count <= 2048 else { return }
 
-            let seq = self.txSeq
-            self.txSeq &+= 1
+            let fType: UInt8 = Self.typeUplink
+            let fFlags: UInt8 = 0x02 | (isWideband ? 0x01 : 0x00) // bit1=ADPCM, bit0=16kHz
+            let lenLo = UInt8(encoded.count & 0xFF)
+            let lenHi = UInt8((encoded.count >> 8) & 0xFF)
 
-            var pkt = Data(capacity: 6 + encoded.count)
-            pkt.append(0xAA)
-            pkt.append(0x55)
-            pkt.append(Self.typeUplink)
-            pkt.append(isWideband ? 0x01 : 0x00)
-            pkt.append(UInt8(seq & 0xFF))
-            pkt.append(UInt8((seq >> 8) & 0xFF))
-            pkt.append(encoded)
+            var csum: UInt8 = fType ^ fFlags ^ lenLo ^ lenHi
+            encoded.withUnsafeBytes { raw in
+                for b in raw {
+                    csum ^= b
+                }
+            }
 
-            conn.send(content: pkt, completion: .contentProcessed { _ in })
+            var frame = Data(capacity: 7 + encoded.count)
+            frame.append(0xAA)
+            frame.append(0x55)
+            frame.append(fType)
+            frame.append(fFlags)
+            frame.append(lenLo)
+            frame.append(lenHi)
+            frame.append(encoded)
+            frame.append(csum)
+
+            tcp.send(content: frame, completion: .contentProcessed { _ in })
         }
     }
 
@@ -395,6 +425,7 @@ final class VoiceBridgeClient: ObservableObject {
         browser = nil
         connection?.cancel()
         connection = nil
+        udpTransport.setTCPConnection(nil)
         udpTransport.stop()
         stopVoiceAudio()
         bridgeConnected = false
@@ -520,6 +551,7 @@ final class VoiceBridgeClient: ObservableObject {
                     self.reconnectFailures = 0
                     self.bridgeConnected = true
                     self.rxBuffer.removeAll(keepingCapacity: true)
+                    self.udpTransport.setTCPConnection(conn)
                     self.udpTransport.start(host: host)
                     self.sendCommand(0x03) // query initial status
                     self.receiveLoop(on: conn)
@@ -536,6 +568,7 @@ final class VoiceBridgeClient: ObservableObject {
     private func handleDisconnect(conn: NWConnection) {
         guard connection === conn else { return }
         connection = nil
+        udpTransport.setTCPConnection(nil)
         udpTransport.stop()
         bridgeConnected = false
         btConnected = false
@@ -643,13 +676,7 @@ final class VoiceBridgeClient: ObservableObject {
     }
 
     private func sendCommand(_ code: UInt8) {
-        guard let conn = connection else { return }
-        let payload = [code]
-        let lenLo: UInt8 = 1
-        let lenHi: UInt8 = 0
-        let csum = FrameType.command.rawValue ^ 0 ^ lenLo ^ lenHi ^ code
-        let frame = Data([0xAA, 0x55, FrameType.command.rawValue, 0, lenLo, lenHi] + payload + [csum])
-        conn.send(content: frame, completion: .contentProcessed { _ in })
+        udpTransport.sendTCPCommand(code)
     }
 
     // MARK: - Voice Audio Lifecycle
@@ -1135,8 +1162,8 @@ private final class VoiceAudioEngineController {
             self.resamplePhase = pos - totalIn
             self.prevInSample = mono[count - 1]
 
-            // Batch uplink into clean 20ms frames (320 samples @ 16kHz, 160 @ 8kHz)
-            let chunkSamples = rate > 12_000 ? 320 : 160
+            // Batch uplink into clean 40ms frames (640 samples @ 16kHz, 320 @ 8kHz = 25 pkt/s)
+            let chunkSamples = rate > 12_000 ? 640 : 320
             while self.uplinkStaging.count >= chunkSamples {
                 let slice = Array(self.uplinkStaging[0..<chunkSamples])
                 self.uplinkStaging.removeFirst(chunkSamples)
