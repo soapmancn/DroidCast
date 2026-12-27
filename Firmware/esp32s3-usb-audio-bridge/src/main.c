@@ -229,9 +229,6 @@ static volatile bool s_status_dirty = true;
 static volatile uint32_t s_uac_mute = 0;
 static volatile uint32_t s_uac_volume = 100;
 
-static int16_t s_upsample_prev = 0;
-static bool s_has_upsample_prev = false;
-
 static void flush_uplink_buf(void) {
     taskENTER_CRITICAL(&s_uplink_mux);
     s_uplink_rd = 0;
@@ -239,8 +236,6 @@ static void flush_uplink_buf(void) {
     s_uplink_cnt = 0;
     s_uplink_primed = false;
     taskEXIT_CRITICAL(&s_uplink_mux);
-    s_has_upsample_prev = false;
-    s_upsample_prev = 0;
 }
 
 static void flush_ringbuffer(RingbufHandle_t rb) {
@@ -295,15 +290,15 @@ static void tcp_send_frame(uint8_t type, uint8_t flags, const uint8_t *payload, 
 }
 
 static void send_status_frame(void) {
-    char json[192];
+    char json[128];
     int usb = s_usb_mounted ? 1 : 0;
     int spk = s_spk_active ? 1 : 0;
     int mic = s_mic_active ? 1 : 0;
     unsigned audio = mic ? 3U : 0U;
     int n = snprintf(
         json, sizeof(json),
-        "{\"bt\":%d,\"audio\":%u,\"call\":0,\"setup\":0,\"num\":\"\",\"mode\":\"usb\",\"usb\":%d,\"spk\":%d,\"mic\":%d}",
-        usb, audio, usb, spk, mic
+        "{\"mode\":\"usb\",\"usb\":%d,\"spk\":%d,\"mic\":%d,\"audio\":%u}",
+        usb, spk, mic, audio
     );
     if (n > 0) {
         if (n >= (int)sizeof(json)) n = (int)sizeof(json) - 1;
@@ -337,7 +332,7 @@ static void push_uplink_pcm(const uint8_t *pcm, size_t len) {
     taskEXIT_CRITICAL(&s_uplink_mux);
 }
 
-static void handle_uplink_samples(const int16_t *samples, size_t count, uint8_t flags) {
+static void handle_uplink_samples(const int16_t *samples, size_t count) {
     if (!samples || count == 0) return;
 
     s_stat_ul_rx++;
@@ -349,31 +344,8 @@ static void handle_uplink_samples(const int16_t *samples, size_t count, uint8_t 
     if (peak > s_stat_ul_peak) s_stat_ul_peak = peak;
     if (peak > s_stat_ul_peak_max) s_stat_ul_peak_max = peak;
 
-    if (flags & 0x04) {
-        // Native 48kHz Int16 mono
-        push_uplink_pcm((const uint8_t *)samples, count * 2);
-        return;
-    }
-
-    // Legacy 16kHz (3x) or 8kHz (6x) linear upsample to 48kHz
-    static int16_t up_buf[3072];
-    size_t factor = (flags & 0x01) ? 3 : 6;
-    if (count * factor > 3072) {
-        count = 3072 / factor;
-    }
-    int16_t prev = s_has_upsample_prev ? s_upsample_prev : samples[0];
-    size_t out_idx = 0;
-    for (size_t i = 0; i < count; i++) {
-        int32_t cur = samples[i];
-        int32_t diff = cur - prev;
-        for (size_t s = 1; s <= factor; s++) {
-            up_buf[out_idx++] = (int16_t)(prev + (diff * (int32_t)s) / (int32_t)factor);
-        }
-        prev = (int16_t)cur;
-    }
-    s_upsample_prev = prev;
-    s_has_upsample_prev = true;
-    push_uplink_pcm((const uint8_t *)up_buf, out_idx * 2);
+    // Native 48kHz Int16 mono
+    push_uplink_pcm((const uint8_t *)samples, count * 2);
 }
 
 // MARK: - USB Audio (UAC) Callbacks
@@ -605,7 +577,6 @@ static void udp_rx_task(void *arg) {
             continue;
         }
         uint8_t type = rx_pkt[2];
-        uint8_t flags = rx_pkt[3];
 
         if (type == FRAME_TYPE_TONE_TEST) {
             s_tone_frames_left = 250; // ~2.5s @ 10ms UAC mic callback
@@ -652,7 +623,7 @@ static void udp_rx_task(void *arg) {
 
         if (type == FRAME_TYPE_UPLINK && n > 10) {
             size_t samples = adpcm_decode_block(rx_pkt + 6, (size_t)(n - 6), decoded_pcm, 1024);
-            handle_uplink_samples(decoded_pcm, samples, flags);
+            handle_uplink_samples(decoded_pcm, samples);
         }
     }
 }
@@ -891,9 +862,9 @@ static void tcp_server_task(void *arg) {
                             if (f_type == FRAME_TYPE_UPLINK && f_len > 0) {
                                 if (f_flags & 0x02) {
                                     size_t samples = adpcm_decode_block(f_payload, f_len, tcp_decoded_pcm, 1024);
-                                    handle_uplink_samples(tcp_decoded_pcm, samples, f_flags);
+                                    handle_uplink_samples(tcp_decoded_pcm, samples);
                                 } else {
-                                    handle_uplink_samples((const int16_t *)f_payload, f_len / 2, f_flags);
+                                    handle_uplink_samples((const int16_t *)f_payload, f_len / 2);
                                 }
                             } else if (f_type == FRAME_TYPE_COMMAND && f_len >= 1) {
                                 if (f_payload[0] == CMD_QUERY_STATUS) {

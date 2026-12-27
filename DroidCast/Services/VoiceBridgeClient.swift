@@ -3,7 +3,7 @@ import Network
 import AVFoundation
 import os
 
-/// Standard IMA/DVI-ADPCM codec (byte-for-byte identical to Firmware/esp32-hfp-bridge/src/main.c).
+/// Standard IMA/DVI-ADPCM codec (byte-for-byte identical to Firmware/esp32s3-usb-audio-bridge/src/main.c).
 /// Block format: [sample0_lo, sample0_hi, step_index, odd_flag] + low-nibble-first 4-bit codes.
 final class IMAADPCMCodec {
     private static let indexTable: [Int] = [
@@ -152,24 +152,15 @@ private final class VoiceUDPTransport {
     private var active = false
     private var micMuted = false
     private var isVoiceActive = false
-    private var isUSBMode = false
 
     private static let udpPort: UInt16 = 27190
     private static let typeDownlink: UInt8 = 0x01
     private static let typeUplink: UInt8 = 0x02
     private static let typeHello: UInt8 = 0x05
 
-    var onAudioPacketWhileInactive: ((Double) -> Void)?
-
     init(queue: DispatchQueue, jitterBuffer: DownlinkJitterBuffer) {
         self.queue = queue
         self.jitterBuffer = jitterBuffer
-    }
-
-    func setUSBMode(_ isUSB: Bool) {
-        queue.async { [weak self] in
-            self?.isUSBMode = isUSB
-        }
     }
 
     func setMicMuted(_ muted: Bool) {
@@ -221,15 +212,14 @@ private final class VoiceUDPTransport {
         }
     }
 
-    func sendUplinkSamples(_ samples: [Int16], sampleRate: Double) {
+    func sendUplinkSamples(_ samples: [Int16]) {
         queue.async { [weak self] in
             guard let self, self.isVoiceActive, !self.micMuted, let tcp = self.tcpConnection else { return }
             let encoded = self.adpcm.encode(pcm16LE: samples)
             guard !encoded.isEmpty, encoded.count <= 2048 else { return }
 
             let fType: UInt8 = Self.typeUplink
-            let rateFlag: UInt8 = sampleRate >= 40_000 ? 0x04 : (sampleRate >= 12_000 ? 0x01 : 0x00)
-            let fFlags: UInt8 = 0x02 | rateFlag // bit1=ADPCM, bit0=16kHz, bit2=48kHz
+            let fFlags: UInt8 = 0x02 | 0x04 // bit1=ADPCM, bit2=48kHz
             let lenLo = UInt8(encoded.count & 0xFF)
             let lenHi = UInt8((encoded.count >> 8) & 0xFF)
 
@@ -327,7 +317,6 @@ private final class VoiceUDPTransport {
             let type = raw[2]
             guard type == Self.typeDownlink else { return }
 
-            let flags = raw[3]
             let seq = UInt16(raw[4]) | (UInt16(raw[5]) << 8)
             if hasRxSeq {
                 let delta = Int16(bitPattern: seq &- lastRxSeq)
@@ -339,44 +328,26 @@ private final class VoiceUDPTransport {
             hasRxSeq = true
             lastRxSeq = seq
 
-            let sampleRate: Double = (flags & 0x02) != 0 ? 48_000 : ((flags & 0x01) != 0 ? 16_000 : 8_000)
-            if !isVoiceActive {
-                if !isUSBMode {
-                    onAudioPacketWhileInactive?(sampleRate)
-                }
-                return
-            }
+            guard isVoiceActive else { return }
 
             let payloadSlice = UnsafeRawBufferPointer(rebasing: raw[6...])
             let floatSamples = IMAADPCMCodec.decode(block: payloadSlice)
             if !floatSamples.isEmpty {
-                jitterBuffer.pushFloatSamples(floatSamples, inputSampleRate: sampleRate)
+                jitterBuffer.pushFloatSamples(floatSamples, inputSampleRate: 48_000)
             }
         }
     }
 }
 
-/// Connects directly over LAN to the standalone ESP32-WROVER HFP gateway (_droidcast-voice._tcp):
-/// - TCP :27189 for reliable status JSON & call control commands (answer/hangup)
-/// - UDP :27190 for low-latency 4:1 IMA-ADPCM voice audio running 100% off @MainActor
+/// Connects directly over LAN to the standalone ESP32-S3 USB Audio bridge (_droidcast-voice._tcp):
+/// - TCP :27189 for reliable status JSON, commands, and 48kHz IMA-ADPCM uplink audio
+/// - UDP :27190 for low-latency 48kHz IMA-ADPCM downlink audio running 100% off @MainActor
 @MainActor
 final class VoiceBridgeClient: ObservableObject {
-    enum BridgeMode: String {
-        case bluetooth = "bt"
-        case usb = "usb"
-    }
-
     @Published private(set) var bridgeConnected = false
-    @Published private(set) var bridgeMode: BridgeMode = .bluetooth
-    @Published private(set) var btConnected = false
     @Published private(set) var usbMounted = false
     @Published private(set) var usbMicActive = false
     @Published private(set) var usbSpkActive = false
-    @Published private(set) var audioSampleRate: Double = 0
-    @Published private(set) var callActive = false
-    /// 0 = idle, 1 = incoming, 2 = outgoing dialing, 3 = alerting
-    @Published private(set) var callSetupState: Int = 0
-    @Published private(set) var callerNumber: String = ""
     @Published private(set) var isVoiceSessionActive = false
     @Published var isMicMuted = false
 
@@ -405,15 +376,10 @@ final class VoiceBridgeClient: ObservableObject {
     }
 
     private struct StatusPayload: Decodable {
-        let bt: Int
+        let usb: Int
+        let spk: Int
+        let mic: Int
         let audio: Int
-        let call: Int
-        let setup: Int
-        let num: String
-        let mode: String?
-        let usb: Int?
-        let spk: Int?
-        let mic: Int?
     }
 
     init() {
@@ -422,17 +388,9 @@ final class VoiceBridgeClient: ObservableObject {
         self.audioController = VoiceAudioEngineController(jitterBuffer: jb)
         self.udpTransport = VoiceUDPTransport(queue: netQ, jitterBuffer: jb)
 
-        // Direct off-MainActor uplink path: mic capture -> ADPCM -> TCP send
-        self.audioController.onCapturedSamples = { [weak udp = self.udpTransport] samples, sampleRate in
-            udp?.sendUplinkSamples(samples, sampleRate: sampleRate)
-        }
-
-        // Only hop to MainActor when first audio packet arrives while inactive
-        self.udpTransport.onAudioPacketWhileInactive = { [weak self] sampleRate in
-            Task { @MainActor in
-                guard let self, !self.isVoiceSessionActive, !self.isStartingVoiceAudio, !self.userSuppressedAudio else { return }
-                self.startVoiceAudio(sampleRate: sampleRate)
-            }
+        // Direct off-MainActor uplink path: mic capture -> 48kHz ADPCM -> TCP send
+        self.audioController.onCapturedSamples = { [weak udp = self.udpTransport] samples in
+            udp?.sendUplinkSamples(samples)
         }
     }
 
@@ -453,34 +411,14 @@ final class VoiceBridgeClient: ObservableObject {
         connection?.cancel()
         connection = nil
         udpTransport.setTCPConnection(nil)
-        udpTransport.setUSBMode(false)
         udpTransport.stop()
         stopVoiceAudio()
         bridgeConnected = false
-        bridgeMode = .bluetooth
-        btConnected = false
         usbMounted = false
         usbMicActive = false
         usbSpkActive = false
-        audioSampleRate = 0
-        callActive = false
-        callSetupState = 0
-        callerNumber = ""
         userSuppressedAudio = false
         manualPinActive = false
-    }
-
-    func answerCall() {
-        userSuppressedAudio = false
-        sendCommand(0x01)
-    }
-
-    func hangupCall() {
-        sendCommand(0x02)
-    }
-
-    func repairBluetooth() {
-        sendCommand(0x04)
     }
 
     func toggleMicMute() {
@@ -494,15 +432,14 @@ final class VoiceBridgeClient: ObservableObject {
             manualPinActive = false
             usbAutoStopTask?.cancel()
             usbAutoStopTask = nil
-            userSuppressedAudio = (bridgeMode == .usb) ? usbMicActive : (audioSampleRate > 0)
+            userSuppressedAudio = usbMicActive
             stopVoiceAudio()
         } else {
             userSuppressedAudio = false
             usbAutoStopTask?.cancel()
             usbAutoStopTask = nil
-            manualPinActive = (bridgeMode == .usb)
-            let rate = (bridgeMode == .usb) ? 48_000 : (audioSampleRate > 0 ? audioSampleRate : 16_000)
-            startVoiceAudio(sampleRate: rate)
+            manualPinActive = true
+            startVoiceAudio()
         }
     }
 
@@ -614,19 +551,13 @@ final class VoiceBridgeClient: ObservableObject {
         guard connection === conn else { return }
         connection = nil
         udpTransport.setTCPConnection(nil)
-        udpTransport.setUSBMode(false)
         udpTransport.stop()
         usbAutoStopTask?.cancel()
         usbAutoStopTask = nil
         bridgeConnected = false
-        bridgeMode = .bluetooth
-        btConnected = false
         usbMounted = false
         usbMicActive = false
         usbSpkActive = false
-        audioSampleRate = 0
-        callActive = false
-        callSetupState = 0
         manualPinActive = false
         stopVoiceAudio()
 
@@ -697,55 +628,27 @@ final class VoiceBridgeClient: ObservableObject {
 
             if FrameType(rawValue: fType) == .status {
                 if let status = try? JSONDecoder().decode(StatusPayload.self, from: Data(payloadBytes)) {
-                    let mode: BridgeMode = (status.mode == "usb") ? .usb : .bluetooth
-                    bridgeMode = mode
-                    udpTransport.setUSBMode(mode == .usb)
+                    usbMounted = status.usb != 0
+                    usbMicActive = status.mic != 0
+                    usbSpkActive = status.spk != 0
 
-                    btConnected = status.bt != 0
-                    usbMounted = (status.usb ?? status.bt) != 0
-                    usbMicActive = (status.mic ?? 0) != 0
-                    usbSpkActive = (status.spk ?? 0) != 0
-                    callActive = status.call != 0
-                    callSetupState = status.setup
-                    callerNumber = status.num
-
-                    let newRate: Double
-                    switch status.audio {
-                    case 3: newRate = 48_000
-                    case 2: newRate = 16_000
-                    case 1: newRate = 8_000
-                    default: newRate = 0
-                    }
-                    audioSampleRate = newRate
-
-                    if mode == .usb {
-                        if usbMicActive || newRate > 0 {
-                            usbAutoStopTask?.cancel()
-                            usbAutoStopTask = nil
-                            if !userSuppressedAudio && !isVoiceSessionActive && !isStartingVoiceAudio {
-                                startVoiceAudio(sampleRate: 48_000)
-                            }
-                        } else {
-                            userSuppressedAudio = false
-                            if isVoiceSessionActive && !manualPinActive && usbAutoStopTask == nil {
-                                usbAutoStopTask = Task { [weak self] in
-                                    try? await Task.sleep(nanoseconds: 2_500_000_000)
-                                    guard let self, !Task.isCancelled else { return }
-                                    self.usbAutoStopTask = nil
-                                    if !self.usbMicActive && !self.manualPinActive {
-                                        self.stopVoiceAudio()
-                                    }
-                                }
-                            }
+                    if usbMicActive || status.audio > 0 {
+                        usbAutoStopTask?.cancel()
+                        usbAutoStopTask = nil
+                        if !userSuppressedAudio && !isVoiceSessionActive && !isStartingVoiceAudio {
+                            startVoiceAudio()
                         }
                     } else {
-                        if newRate > 0 {
-                            if !userSuppressedAudio {
-                                startVoiceAudio(sampleRate: newRate)
+                        userSuppressedAudio = false
+                        if isVoiceSessionActive && !manualPinActive && usbAutoStopTask == nil {
+                            usbAutoStopTask = Task { [weak self] in
+                                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                                guard let self, !Task.isCancelled else { return }
+                                self.usbAutoStopTask = nil
+                                if !self.usbMicActive && !self.manualPinActive {
+                                    self.stopVoiceAudio()
+                                }
                             }
-                        } else {
-                            userSuppressedAudio = false
-                            stopVoiceAudio()
                         }
                     }
                 }
@@ -768,13 +671,8 @@ final class VoiceBridgeClient: ObservableObject {
 
     // MARK: - Voice Audio Lifecycle
 
-    private func startVoiceAudio(sampleRate: Double) {
-        guard !isVoiceSessionActive, !isStartingVoiceAudio else {
-            if isVoiceSessionActive {
-                audioController.updateTargetSampleRate(sampleRate)
-            }
-            return
-        }
+    private func startVoiceAudio() {
+        guard !isVoiceSessionActive, !isStartingVoiceAudio else { return }
         isStartingVoiceAudio = true
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             Task { @MainActor in
@@ -786,7 +684,7 @@ final class VoiceBridgeClient: ObservableObject {
                 self.onVoiceAudioActiveChanged?(true)
                 self.audioController.setMicMuted(self.isMicMuted)
                 self.udpTransport.setMicMuted(self.isMicMuted)
-                self.audioController.start(targetSampleRate: sampleRate) { [weak self] ok in
+                self.audioController.start { [weak self] ok in
                     Task { @MainActor in
                         guard let self else { return }
                         self.isStartingVoiceAudio = false
@@ -816,8 +714,8 @@ final class VoiceBridgeClient: ObservableObject {
     }
 }
 
-/// Lock-protected continuous Float ring buffer tuned for ESP32 Wi-Fi+BT coexistence spikes.
-/// Uses 140ms pre-buffering, soft underrun tolerance, and continuous linear resampling.
+/// Lock-protected continuous Float ring buffer tuned for low-latency 48kHz USB Audio over Wi-Fi.
+/// Uses 60ms pre-buffering, soft underrun tolerance, and a fast 1:1 path when rates match.
 private final class DownlinkJitterBuffer {
     private var lock = os_unfair_lock_s()
     private var ring: [Float]
@@ -826,7 +724,6 @@ private final class DownlinkJitterBuffer {
     private var count = 0
 
     private var outRate: Double = 48_000
-    private var lowLatency = false
     private var isPrimed = false
     private var emptyCallbacks = 0
     private var lastSample: Float = 0
@@ -834,19 +731,18 @@ private final class DownlinkJitterBuffer {
     private var prevInSample: Float = 0
     private var hasPrevInSample = false
 
-    private var startThreshold: Int { Int(outRate * (lowLatency ? 0.06 : 0.14)) }
-    private var reprimeThreshold: Int { Int(outRate * (lowLatency ? 0.04 : 0.10)) }
-    private var maxCapacityFrames: Int { Int(outRate * (lowLatency ? 0.22 : 0.34)) }
-    private var trimTargetFrames: Int { Int(outRate * (lowLatency ? 0.09 : 0.16)) }
+    private var startThreshold: Int { Int(outRate * 0.06) }
+    private var reprimeThreshold: Int { Int(outRate * 0.04) }
+    private var maxCapacityFrames: Int { Int(outRate * 0.22) }
+    private var trimTargetFrames: Int { Int(outRate * 0.09) }
 
     init(capacity: Int = 32_768) {
         self.ring = [Float](repeating: 0, count: capacity)
     }
 
-    func reset(outputSampleRate: Double, lowLatency: Bool = false) {
+    func reset(outputSampleRate: Double) {
         os_unfair_lock_lock(&lock)
         outRate = max(8_000, outputSampleRate)
-        self.lowLatency = lowLatency
         readIdx = 0
         writeIdx = 0
         count = 0
@@ -985,15 +881,17 @@ private final class DownlinkJitterBuffer {
 }
 
 /// Full-duplex AVAudioEngine with hardware VoiceProcessingIO (AEC + AGC + NS)
-/// using a continuous AVAudioSourceNode jitter buffer and 20ms uplink sample batching.
+/// using a continuous AVAudioSourceNode jitter buffer and 20ms @ 48kHz uplink sample batching.
 private final class VoiceAudioEngineController {
-    var onCapturedSamples: (([Int16], Double) -> Void)?
+    var onCapturedSamples: (([Int16]) -> Void)?
+
+    private static let targetSampleRate: Double = 48_000
+    private static let uplinkChunkSamples = 960 // 20ms @ 48kHz
 
     private let queue = DispatchQueue(label: "com.droidcast.voice.audio", qos: .userInteractive)
     private let jitterBuffer: DownlinkJitterBuffer
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
-    private var targetRate: Double = 16_000
     private var micMuted = false
     private var resamplePhase: Double = 0
     private var prevInSample: Float = 0
@@ -1020,21 +918,13 @@ private final class VoiceAudioEngineController {
         }
     }
 
-    func updateTargetSampleRate(_ rate: Double) {
-        queue.async { [weak self] in
-            guard let self, abs(self.targetRate - rate) > 1 else { return }
-            self.targetRate = rate
-            self.resetUplinkResamplerLocked()
-        }
-    }
-
-    func start(targetSampleRate: Double, completion: @escaping (Bool) -> Void) {
+    func start(completion: @escaping (Bool) -> Void) {
         queue.async { [weak self] in
             guard let self else {
                 completion(false)
                 return
             }
-            completion(self.startLocked(targetSampleRate: targetSampleRate))
+            completion(self.startLocked())
         }
     }
 
@@ -1051,9 +941,8 @@ private final class VoiceAudioEngineController {
         uplinkStaging.removeAll(keepingCapacity: true)
     }
 
-    private func startLocked(targetSampleRate: Double) -> Bool {
+    private func startLocked() -> Bool {
         stopLocked()
-        self.targetRate = targetSampleRate
         self.isIntendedRunning = true
         self.lastMicCallbackTime = CFAbsoluteTimeGetCurrent()
 
@@ -1071,7 +960,7 @@ private final class VoiceAudioEngineController {
             let hwOutRate = eng.outputNode.outputFormat(forBus: 0).sampleRate
             let outRate = hwOutRate > 0 ? hwOutRate : (session.sampleRate > 0 ? session.sampleRate : 48_000)
             let outFmt = AVAudioFormat(standardFormatWithSampleRate: outRate, channels: 1)!
-            jitterBuffer.reset(outputSampleRate: outFmt.sampleRate, lowLatency: targetSampleRate >= 40_000)
+            jitterBuffer.reset(outputSampleRate: outFmt.sampleRate)
 
             let jb = self.jitterBuffer
             let srcNode = AVAudioSourceNode(format: outFmt) { _, _, frameCount, audioBufferList -> OSStatus in
@@ -1119,7 +1008,7 @@ private final class VoiceAudioEngineController {
                 let now = CFAbsoluteTimeGetCurrent()
                 guard (now - self.lastAutoRestartTime) > 1.0 else { return }
                 self.lastAutoRestartTime = now
-                _ = self.startLocked(targetSampleRate: self.targetRate)
+                _ = self.startLocked()
             }
         }
         let intObs = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
@@ -1130,7 +1019,7 @@ private final class VoiceAudioEngineController {
                 let now = CFAbsoluteTimeGetCurrent()
                 guard (now - self.lastAutoRestartTime) > 1.0 else { return }
                 self.lastAutoRestartTime = now
-                _ = self.startLocked(targetSampleRate: self.targetRate)
+                _ = self.startLocked()
             }
         }
         observers = [cfgObs, intObs]
@@ -1143,7 +1032,7 @@ private final class VoiceAudioEngineController {
             let now = CFAbsoluteTimeGetCurrent()
             if (now - self.lastMicCallbackTime) > 2.5 && (now - self.lastAutoRestartTime) > 3.5 {
                 self.lastAutoRestartTime = now
-                _ = self.startLocked(targetSampleRate: self.targetRate)
+                _ = self.startLocked()
             }
         }
         timer.resume()
@@ -1208,7 +1097,7 @@ private final class VoiceAudioEngineController {
             guard let self else { return }
             self.lastMicCallbackTime = CFAbsoluteTimeGetCurrent()
             guard !self.micMuted else { return }
-            let rate = self.targetRate
+            let rate = Self.targetSampleRate
             let count = mono.count
 
             if abs(inRate - rate) < 1.0 {
@@ -1276,12 +1165,12 @@ private final class VoiceAudioEngineController {
                 self.prevInSample = mono[count - 1]
             }
 
-            // Batch uplink into clean frames (20ms @ 48kHz = 960 samples, 40ms @ 16/8kHz = 640/320)
-            let chunkSamples = rate >= 40_000 ? 960 : (rate > 12_000 ? 640 : 320)
+            // Batch uplink into clean 20ms @ 48kHz frames (960 samples)
+            let chunkSamples = Self.uplinkChunkSamples
             while self.uplinkStaging.count >= chunkSamples {
                 let slice = Array(self.uplinkStaging[0..<chunkSamples])
                 self.uplinkStaging.removeFirst(chunkSamples)
-                self.onCapturedSamples?(slice, rate)
+                self.onCapturedSamples?(slice)
             }
         }
     }

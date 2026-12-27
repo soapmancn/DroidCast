@@ -41,8 +41,6 @@ struct RemoteScreenView: View {
                 .transition(.opacity)
             }
 
-            VoiceCallOverlayView(voiceBridge: viewModel.voiceBridge)
-
             if showControls {
                 VStack {
                     topBar
@@ -106,12 +104,11 @@ struct RemoteScreenView: View {
             }
         ]
         if viewModel.voiceBridge.bridgeConnected {
-            let isUSB = viewModel.voiceBridge.bridgeMode == .usb
             let active = viewModel.voiceBridge.isVoiceSessionActive
             items.append(.init(
                 id: "voice",
-                icon: isUSB ? "headphones" : (active ? "phone.down.fill" : "phone.fill"),
-                label: isUSB ? (active ? "关耳麦" : "耳麦") : (active ? "关通话" : "通话")
+                icon: "headphones",
+                label: active ? "关耳麦" : "耳麦"
             ) {
                 viewModel.voiceBridge.toggleVoiceSession()
             })
@@ -336,19 +333,15 @@ private struct VoiceCallBarButton: View {
     @ObservedObject var voiceBridge: VoiceBridgeClient
 
     var body: some View {
-        let isUSB = voiceBridge.bridgeMode == .usb
         let active = voiceBridge.isVoiceSessionActive
-        let ready = isUSB ? voiceBridge.usbMounted : voiceBridge.btConnected
-        let icon = isUSB ? "headphones" : (active ? "phone.down.fill" : "phone.fill")
-        let label = isUSB
-            ? (active ? "耳麦中" : (ready ? "耳麦" : "未插USB"))
-            : (active ? "通话中" : "通话")
+        let ready = voiceBridge.usbMounted
+        let label = active ? "耳麦中" : (ready ? "耳麦" : "未插USB")
 
         Button {
             voiceBridge.toggleVoiceSession()
         } label: {
             VStack(spacing: 4) {
-                Image(systemName: icon)
+                Image(systemName: "headphones")
                     .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(
                         active
@@ -369,91 +362,19 @@ private struct VoiceCallTopBarIcon: View {
     @ObservedObject var voiceBridge: VoiceBridgeClient
 
     var body: some View {
-        if voiceBridge.isVoiceSessionActive || voiceBridge.callActive {
-            HStack(spacing: 8) {
-                Button {
-                    voiceBridge.toggleMicMute()
-                } label: {
-                    Image(systemName: voiceBridge.isMicMuted ? "mic.slash.fill" : "mic.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(voiceBridge.isMicMuted ? LiquidGlassPalette.danger : LiquidGlassPalette.emerald)
-                        .frame(width: 34, height: 34)
-                        .liquidGlassCircle()
-                }
-                .buttonStyle(LiquidGlassPressStyle())
-                .accessibilityLabel(voiceBridge.isMicMuted ? "取消静音麦克风" : "静音麦克风")
-
-                if voiceBridge.callActive {
-                    Button {
-                        voiceBridge.hangupCall()
-                    } label: {
-                        Image(systemName: "phone.down.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 34, height: 34)
-                            .background(LiquidGlassPalette.danger.opacity(0.92), in: Circle())
-                            .overlay(Circle().strokeBorder(.white.opacity(0.28), lineWidth: 0.7))
-                            .shadow(color: LiquidGlassPalette.danger.opacity(0.4), radius: 8, y: 3)
-                    }
-                    .buttonStyle(LiquidGlassPressStyle())
-                    .accessibilityLabel("挂断通话")
-                }
+        if voiceBridge.isVoiceSessionActive {
+            Button {
+                voiceBridge.toggleMicMute()
+            } label: {
+                Image(systemName: voiceBridge.isMicMuted ? "mic.slash.fill" : "mic.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(voiceBridge.isMicMuted ? LiquidGlassPalette.danger : LiquidGlassPalette.emerald)
+                    .frame(width: 34, height: 34)
+                    .liquidGlassCircle()
             }
+            .buttonStyle(LiquidGlassPressStyle())
+            .accessibilityLabel(voiceBridge.isMicMuted ? "取消静音麦克风" : "静音麦克风")
             .transition(.opacity.combined(with: .scale(scale: 0.9)))
-        }
-    }
-}
-
-private struct VoiceCallOverlayView: View {
-    @ObservedObject var voiceBridge: VoiceBridgeClient
-
-    var body: some View {
-        // Only show a compact floating pill while an incoming call is actively ringing
-        if voiceBridge.callSetupState == 1 {
-            let num = voiceBridge.callerNumber.isEmpty ? "蓝牙来电" : voiceBridge.callerNumber
-            VStack {
-                HStack(spacing: 10) {
-                    Circle()
-                        .fill(LiquidGlassPalette.emerald)
-                        .frame(width: 7, height: 7)
-                        .shadow(color: LiquidGlassPalette.emerald.opacity(0.85), radius: 4)
-
-                    Text("来电 · \(num)")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-
-                    Button {
-                        voiceBridge.answerCall()
-                    } label: {
-                        Image(systemName: "phone.fill")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 30, height: 30)
-                            .background(LiquidGlassPalette.emerald, in: Circle())
-                    }
-                    .buttonStyle(LiquidGlassPressStyle())
-
-                    Button {
-                        voiceBridge.hangupCall()
-                    } label: {
-                        Image(systemName: "phone.down.fill")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 30, height: 30)
-                            .background(LiquidGlassPalette.danger, in: Circle())
-                    }
-                    .buttonStyle(LiquidGlassPressStyle())
-                }
-                .padding(.leading, 14)
-                .padding(.trailing, 8)
-                .padding(.vertical, 7)
-                .liquidGlassCapsule(prominent: true)
-                .padding(.top, 56)
-
-                Spacer()
-            }
-            .transition(.move(edge: .top).combined(with: .opacity))
         }
     }
 }
