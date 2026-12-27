@@ -344,6 +344,7 @@ final class VoiceBridgeClient: ObservableObject {
     private var isRunning = false
     private var resolvedEndpoint: (host: String, port: UInt16)?
     private var rxBuffer: [UInt8] = []
+    private var reconnectFailures = 0
     private var userSuppressedAudio = false
     private var isStartingVoiceAudio = false
 
@@ -444,7 +445,11 @@ final class VoiceBridgeClient: ObservableObject {
         let newBrowser = NWBrowser(for: .bonjour(type: "_droidcast-voice._tcp", domain: "local."), using: params)
         newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
             guard let first = results.first else { return }
-            self?.resolveAndConnect(endpoint: first.endpoint)
+            let ep = first.endpoint
+            Task { @MainActor in
+                guard let self, self.isRunning, self.connection == nil else { return }
+                self.resolveAndConnect(endpoint: ep)
+            }
         }
         newBrowser.start(queue: networkQueue)
         browser = newBrowser
@@ -510,6 +515,9 @@ final class VoiceBridgeClient: ObservableObject {
                 guard let self, self.connection === conn else { return }
                 switch state {
                 case .ready:
+                    self.browser?.cancel()
+                    self.browser = nil
+                    self.reconnectFailures = 0
                     self.bridgeConnected = true
                     self.rxBuffer.removeAll(keepingCapacity: true)
                     self.udpTransport.start(host: host)
@@ -537,13 +545,15 @@ final class VoiceBridgeClient: ObservableObject {
         stopVoiceAudio()
 
         guard isRunning else { return }
+        reconnectFailures += 1
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard let self, !Task.isCancelled, self.isRunning, self.connection == nil else { return }
-            if let ep = self.resolvedEndpoint {
+            if self.reconnectFailures <= 2, let ep = self.resolvedEndpoint {
                 self.connectTCP(host: ep.host, port: ep.port)
             } else {
+                self.resolvedEndpoint = nil
                 self.startBrowsing()
             }
         }
@@ -858,6 +868,11 @@ private final class VoiceAudioEngineController {
     private var prevInSample: Float = 0
     private var hasPrevInSample = false
     private var uplinkStaging: [Int16] = []
+    private var isIntendedRunning = false
+    private var lastMicCallbackTime: CFAbsoluteTime = 0
+    private var lastAutoRestartTime: CFAbsoluteTime = 0
+    private var watchdogTimer: DispatchSourceTimer?
+    private var observers: [NSObjectProtocol] = []
 
     init(jitterBuffer: DownlinkJitterBuffer) {
         self.jitterBuffer = jitterBuffer
@@ -908,6 +923,8 @@ private final class VoiceAudioEngineController {
     private func startLocked(targetSampleRate: Double) -> Bool {
         stopLocked()
         self.targetRate = targetSampleRate
+        self.isIntendedRunning = true
+        self.lastMicCallbackTime = CFAbsoluteTimeGetCurrent()
 
         do {
             let session = AVAudioSession.sharedInstance()
@@ -945,17 +962,17 @@ private final class VoiceAudioEngineController {
             eng.connect(srcNode, to: eng.mainMixerNode, format: outFmt)
             eng.connect(eng.mainMixerNode, to: eng.outputNode, format: nil)
 
-            eng.prepare()
-
             input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
                 self?.handleMicBuffer(buffer)
             }
 
+            eng.prepare()
             try eng.start()
 
             self.engine = eng
             self.sourceNode = srcNode
             self.resetUplinkResamplerLocked()
+            self.installObserversAndWatchdogLocked(engine: eng)
             return true
         } catch {
             stopLocked()
@@ -963,7 +980,54 @@ private final class VoiceAudioEngineController {
         }
     }
 
+    private func installObserversAndWatchdogLocked(engine eng: AVAudioEngine) {
+        let nc = NotificationCenter.default
+        let cfgObs = nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: eng, queue: nil) { [weak self] _ in
+            self?.queue.async {
+                guard let self, self.isIntendedRunning else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                guard (now - self.lastAutoRestartTime) > 1.0 else { return }
+                self.lastAutoRestartTime = now
+                _ = self.startLocked(targetSampleRate: self.targetRate)
+            }
+        }
+        let intObs = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
+            self?.queue.async {
+                guard let self, self.isIntendedRunning else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                guard (now - self.lastAutoRestartTime) > 1.0 else { return }
+                self.lastAutoRestartTime = now
+                _ = self.startLocked(targetSampleRate: self.targetRate)
+            }
+        }
+        observers = [cfgObs, intObs]
+
+        watchdogTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 1.5, repeating: 1.5)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.isIntendedRunning, !self.micMuted else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            if (now - self.lastMicCallbackTime) > 2.5 && (now - self.lastAutoRestartTime) > 3.5 {
+                self.lastAutoRestartTime = now
+                _ = self.startLocked(targetSampleRate: self.targetRate)
+            }
+        }
+        timer.resume()
+        watchdogTimer = timer
+    }
+
     private func stopLocked() {
+        isIntendedRunning = false
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
+        let nc = NotificationCenter.default
+        for obs in observers {
+            nc.removeObserver(obs)
+        }
+        observers.removeAll()
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
         engine = nil
@@ -1010,7 +1074,9 @@ private final class VoiceAudioEngineController {
         }
 
         queue.async { [weak self] in
-            guard let self, !self.micMuted else { return }
+            guard let self else { return }
+            self.lastMicCallbackTime = CFAbsoluteTimeGetCurrent()
+            guard !self.micMuted else { return }
             let rate = self.targetRate
             let step = inRate / rate
             guard step > 0 else { return }
