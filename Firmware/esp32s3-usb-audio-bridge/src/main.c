@@ -16,8 +16,9 @@
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "mdns.h"
-#include "usb_device_uac.h"
+#include "esp_private/usb_phy.h"
 #include "tusb.h"
+#include "uac_descriptors.h"
 
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
@@ -49,7 +50,12 @@ static const char *TAG = "remote-voice-usb";
 #define TRIM_UPLINK_TARGET    7680   // 80ms @ 48kHz mono Int16
 #define DOWNLINK_BATCH_BYTES  960    // 10ms @ 48kHz mono Int16 (480 samples)
 
-// Standard IMA/DVI-ADPCM tables (shared identically with iOS VoiceBridgeClient.swift)
+enum {
+    VOLUME_CTRL_0_DB = 0,
+    VOLUME_CTRL_50_DB = 12800
+};
+
+// Standard IMA/DVI-ADPCM tables (kept for optional legacy uplink decode fallback)
 static const int8_t k_adpcm_index_table[16] = {
     -1, -1, -1, -1, 2, 4, 6, 8,
     -1, -1, -1, -1, 2, 4, 6, 8
@@ -66,77 +72,6 @@ static const int16_t k_adpcm_step_table[89] = {
      5894,  6484,  7132,  7845,  8630,  9493, 10442, 11487, 12635, 13899,
     15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
 };
-
-typedef struct {
-    int32_t predictor;
-    int32_t step_index;
-} adpcm_state_t;
-
-static adpcm_state_t s_enc_state = {0, 0};
-
-static size_t adpcm_encode_block(const int16_t *samples, size_t sample_count, uint8_t *out, adpcm_state_t *state) {
-    if (sample_count == 0) return 0;
-    int32_t pred = samples[0];
-    int32_t idx = state->step_index;
-    if (idx < 0) idx = 0;
-    if (idx > 88) idx = 88;
-
-    size_t nibbles = sample_count - 1;
-    out[0] = (uint8_t)(pred & 0xFF);
-    out[1] = (uint8_t)((pred >> 8) & 0xFF);
-    out[2] = (uint8_t)idx;
-    out[3] = (uint8_t)(nibbles & 1);
-
-    size_t out_pos = 4;
-    uint8_t pending = 0;
-    for (size_t i = 1; i < sample_count; i++) {
-        int32_t diff = (int32_t)samples[i] - pred;
-        uint8_t code = 0;
-        if (diff < 0) {
-            code = 8;
-            diff = -diff;
-        }
-        int32_t step = k_adpcm_step_table[idx];
-        int32_t vpdiff = step >> 3;
-        if (diff >= step) {
-            code |= 4;
-            diff -= step;
-            vpdiff += step;
-        }
-        step >>= 1;
-        if (diff >= step) {
-            code |= 2;
-            diff -= step;
-            vpdiff += step;
-        }
-        step >>= 1;
-        if (diff >= step) {
-            code |= 1;
-            vpdiff += step;
-        }
-        if (code & 8) pred -= vpdiff;
-        else pred += vpdiff;
-        if (pred > 32767) pred = 32767;
-        if (pred < -32768) pred = -32768;
-
-        idx += k_adpcm_index_table[code];
-        if (idx < 0) idx = 0;
-        if (idx > 88) idx = 88;
-
-        if (((i - 1) & 1) == 0) {
-            pending = code & 0x0F;
-        } else {
-            out[out_pos++] = (uint8_t)(pending | ((code & 0x0F) << 4));
-        }
-    }
-    if (nibbles & 1) {
-        out[out_pos++] = pending;
-    }
-
-    state->predictor = pred;
-    state->step_index = idx;
-    return out_pos;
-}
 
 static size_t adpcm_decode_block(const uint8_t *in, size_t in_len, int16_t *out, size_t max_samples) {
     if (in_len < 4 || max_samples == 0) return 0;
@@ -187,6 +122,7 @@ static size_t s_uplink_rd = 0;
 static size_t s_uplink_wr = 0;
 static size_t s_uplink_cnt = 0;
 static bool s_uplink_primed = false;
+static uint32_t s_uplink_slip_div = 0;
 static portMUX_TYPE s_uplink_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static volatile uint32_t s_stat_dl_in = 0;
@@ -225,14 +161,17 @@ static struct sockaddr_in s_udp_peer = {0};
 static volatile bool s_has_udp_peer = false;
 static uint16_t s_udp_tx_seq = 0;
 
+static usb_phy_handle_t s_usb_phy = NULL;
+static int8_t s_uac_mute[SPEAK_CHANNEL_NUM + 1] = {0};
+static int16_t s_uac_volume[SPEAK_CHANNEL_NUM + 1] = {0};
 static volatile bool s_usb_mounted = false;
+static volatile bool s_spk_open = false;
+static volatile bool s_mic_open = false;
 static volatile bool s_spk_active = false;
 static volatile bool s_mic_active = false;
 static volatile TickType_t s_last_spk_tick = 0;
 static volatile TickType_t s_last_mic_tick = 0;
 static volatile bool s_status_dirty = true;
-static volatile uint32_t s_uac_mute = 0;
-static volatile uint32_t s_uac_volume = 100;
 
 static void flush_uplink_buf(void) {
     taskENTER_CRITICAL(&s_uplink_mux);
@@ -240,6 +179,7 @@ static void flush_uplink_buf(void) {
     s_uplink_wr = 0;
     s_uplink_cnt = 0;
     s_uplink_primed = false;
+    s_uplink_slip_div = 0;
     taskEXIT_CRITICAL(&s_uplink_mux);
 }
 
@@ -321,6 +261,8 @@ static void push_uplink_pcm(const uint8_t *pcm, size_t len) {
         size_t target_keep = (len < TRIM_UPLINK_TARGET) ? (TRIM_UPLINK_TARGET - len) : 0;
         if (s_uplink_cnt > target_keep) {
             size_t drop = s_uplink_cnt - target_keep;
+            if (drop & 1) drop++;
+            if (drop > s_uplink_cnt) drop = s_uplink_cnt;
             s_uplink_rd = (s_uplink_rd + drop) % UPLINK_BUF_SIZE;
             s_uplink_cnt -= drop;
         }
@@ -348,40 +290,218 @@ static void handle_uplink_samples(const int16_t *samples, size_t count) {
     if (peak > s_stat_ul_peak) s_stat_ul_peak = peak;
     if (peak > s_stat_ul_peak_max) s_stat_ul_peak_max = peak;
 
-    // Native 48kHz Int16 mono
     push_uplink_pcm((const uint8_t *)samples, count * 2);
 }
 
-// MARK: - USB Audio (UAC) Callbacks
+// MARK: - Direct Core-1 TinyUSB UAC2 Callbacks
 
-static esp_err_t uac_output_cb(uint8_t *buf, size_t len, void *arg) {
-    (void)arg;
-    s_last_spk_tick = xTaskGetTickCount();
+void tud_mount_cb(void) {
+    s_usb_mounted = true;
+    s_spk_open = false;
+    s_mic_open = false;
+    s_status_dirty = true;
+    ESP_LOGI(TAG, "USB mounted");
+}
+
+void tud_umount_cb(void) {
+    s_usb_mounted = false;
+    s_spk_open = false;
+    s_mic_open = false;
+    s_spk_active = false;
+    s_mic_active = false;
+    s_status_dirty = true;
+    ESP_LOGI(TAG, "USB unmounted");
+}
+
+void tud_suspend_cb(bool remote_wakeup_en) {
+    (void)remote_wakeup_en;
+    s_spk_open = false;
+    s_mic_open = false;
+    s_spk_active = false;
+    s_mic_active = false;
+    s_status_dirty = true;
+    ESP_LOGI(TAG, "USB suspended");
+}
+
+void tud_resume_cb(void) {
+    ESP_LOGI(TAG, "USB resumed");
+}
+
+void tud_audio_feedback_params_cb(uint8_t func_id, uint8_t alt_itf, audio_feedback_params_t *feedback_param) {
+    (void)func_id;
+    (void)alt_itf;
+    feedback_param->method = AUDIO_FEEDBACK_METHOD_DISABLED;
+    feedback_param->sample_freq = DEFAULT_SAMPLE_RATE;
+}
+
+static bool uac_clock_get_request(uint8_t rhport, audio_control_request_t const *request) {
+    if (request->bControlSelector == AUDIO_CS_CTRL_SAM_FREQ) {
+        if (request->bRequest == AUDIO_CS_REQ_CUR) {
+            audio_control_cur_4_t curf = { (int32_t)tu_htole32(DEFAULT_SAMPLE_RATE) };
+            return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &curf, sizeof(curf));
+        } else if (request->bRequest == AUDIO_CS_REQ_RANGE) {
+            audio_control_range_4_n_t(1) rangef = {
+                .wNumSubRanges = tu_htole16(1),
+                .subrange = { { .bMin = DEFAULT_SAMPLE_RATE, .bMax = DEFAULT_SAMPLE_RATE, .bRes = 0 } }
+            };
+            return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &rangef, sizeof(rangef));
+        }
+    } else if (request->bControlSelector == AUDIO_CS_CTRL_CLK_VALID && request->bRequest == AUDIO_CS_REQ_CUR) {
+        audio_control_cur_1_t cur_valid = { .bCur = 1 };
+        return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &cur_valid, sizeof(cur_valid));
+    }
+    return false;
+}
+
+static bool uac_clock_set_request(audio_control_request_t const *request, uint8_t const *buf) {
+    if (request->bRequest != AUDIO_CS_REQ_CUR) return false;
+    if (request->bControlSelector == AUDIO_CS_CTRL_SAM_FREQ && request->wLength == sizeof(audio_control_cur_4_t)) {
+        uint32_t rate = (uint32_t)((audio_control_cur_4_t const *)buf)->bCur;
+        return rate == DEFAULT_SAMPLE_RATE;
+    }
+    return false;
+}
+
+static bool uac_feature_get_request(uint8_t rhport, audio_control_request_t const *request) {
+    uint8_t ch = request->bChannelNumber;
+    if (ch > SPEAK_CHANNEL_NUM) ch = 0;
+
+    if (request->bControlSelector == AUDIO_FU_CTRL_MUTE && request->bRequest == AUDIO_CS_REQ_CUR) {
+        audio_control_cur_1_t mute1 = { .bCur = s_uac_mute[ch] };
+        return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &mute1, sizeof(mute1));
+    }
+    if (request->bControlSelector == AUDIO_FU_CTRL_VOLUME) {
+        if (request->bRequest == AUDIO_CS_REQ_RANGE) {
+            audio_control_range_2_n_t(1) range_vol = {
+                .wNumSubRanges = tu_htole16(1),
+                .subrange = { { .bMin = tu_htole16(-VOLUME_CTRL_50_DB), .bMax = tu_htole16(VOLUME_CTRL_0_DB), .bRes = tu_htole16(256) } }
+            };
+            return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &range_vol, sizeof(range_vol));
+        } else if (request->bRequest == AUDIO_CS_REQ_CUR) {
+            audio_control_cur_2_t cur_vol = { .bCur = tu_htole16(s_uac_volume[ch]) };
+            return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &cur_vol, sizeof(cur_vol));
+        }
+    }
+    return false;
+}
+
+static bool uac_feature_set_request(audio_control_request_t const *request, uint8_t const *buf) {
+    if (request->bRequest != AUDIO_CS_REQ_CUR) return false;
+    uint8_t ch = request->bChannelNumber;
+    if (ch > SPEAK_CHANNEL_NUM) ch = 0;
+
+    if (request->bControlSelector == AUDIO_FU_CTRL_MUTE && request->wLength == sizeof(audio_control_cur_1_t)) {
+        s_uac_mute[ch] = ((audio_control_cur_1_t const *)buf)->bCur;
+        return true;
+    }
+    if (request->bControlSelector == AUDIO_FU_CTRL_VOLUME && request->wLength == sizeof(audio_control_cur_2_t)) {
+        s_uac_volume[ch] = ((audio_control_cur_2_t const *)buf)->bCur;
+        return true;
+    }
+    return false;
+}
+
+bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
+    audio_control_request_t const *request = (audio_control_request_t const *)p_request;
+    if (request->bEntityID == UAC2_ENTITY_CLOCK) {
+        return uac_clock_get_request(rhport, request);
+    }
+    if (request->bEntityID == UAC2_ENTITY_SPK_FEATURE_UNIT) {
+        return uac_feature_get_request(rhport, request);
+    }
+    return false;
+}
+
+bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p_request, uint8_t *buf) {
+    (void)rhport;
+    audio_control_request_t const *request = (audio_control_request_t const *)p_request;
+    if (request->bEntityID == UAC2_ENTITY_SPK_FEATURE_UNIT) {
+        return uac_feature_set_request(request, buf);
+    }
+    if (request->bEntityID == UAC2_ENTITY_CLOCK) {
+        return uac_clock_set_request(request, buf);
+    }
+    return false;
+}
+
+bool tud_audio_set_itf_close_EP_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
+    (void)rhport;
+    uint8_t const itf = tu_u16_low(tu_le16toh(p_request->wIndex));
+    uint8_t const alt = tu_u16_low(tu_le16toh(p_request->wValue));
+
+    if (itf == ITF_NUM_AUDIO_STREAMING_SPK && alt == 0) {
+        s_spk_open = false;
+    } else if (itf == ITF_NUM_AUDIO_STREAMING_MIC && alt == 0) {
+        s_mic_open = false;
+        s_status_dirty = true;
+    }
+    return true;
+}
+
+bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
+    (void)rhport;
+    uint8_t const itf = tu_u16_low(tu_le16toh(p_request->wIndex));
+    uint8_t const alt = tu_u16_low(tu_le16toh(p_request->wValue));
+
+    if (itf == ITF_NUM_AUDIO_STREAMING_SPK && alt != 0) {
+        tud_audio_n_clear_ep_out_ff(0);
+        tud_audio_n_fb_set(0, 48UL << 16); // exact 48.000 samples/ms
+        s_spk_open = true;
+    } else if (itf == ITF_NUM_AUDIO_STREAMING_MIC && alt != 0) {
+        tud_audio_n_clear_ep_in_ff(0);
+        static const uint8_t zeros[96] = {0};
+        for (int i = 0; i < 5; i++) {
+            tud_audio_n_write(0, zeros, sizeof(zeros)); // 5ms initial cushion
+        }
+        s_mic_open = true;
+        s_status_dirty = true;
+    }
+    return true;
+}
+
+bool tud_audio_rx_done_isr(uint8_t rhport, uint16_t n_bytes_received, uint8_t func_id, uint8_t ep_out, uint8_t cur_alt_setting) {
+    (void)rhport;
+    (void)n_bytes_received;
+    (void)ep_out;
+    (void)cur_alt_setting;
+
+    s_last_spk_tick = xTaskGetTickCountFromISR();
     s_stat_dl_in++;
 
-    if (!buf || len < 4 || !s_has_udp_peer) {
-        return ESP_OK;
+    static uint8_t raw_stereo[512];
+    static int16_t mono_buf[128];
+
+    uint16_t avail = tud_audio_n_available(func_id) & ~((uint16_t)3U);
+    if (avail == 0) {
+        return true;
     }
 
-    // Downmix 48kHz stereo Int16 LE -> 48kHz mono Int16 LE
-    const int16_t *stereo = (const int16_t *)buf;
-    size_t frames = len / 4;
-    static int16_t mono_buf[1024];
-    size_t offset = 0;
     size_t queued_now = 0;
+    while (avail >= 4) {
+        uint16_t want = (avail > sizeof(raw_stereo)) ? (uint16_t)sizeof(raw_stereo) : avail;
+        want &= ~((uint16_t)3U);
+        uint16_t got = tud_audio_n_read(func_id, raw_stereo, want);
+        if (got < 4) {
+            break;
+        }
+        avail = tud_audio_n_available(func_id) & ~((uint16_t)3U);
 
-    while (offset < frames) {
-        size_t chunk = frames - offset;
-        if (chunk > 1024) chunk = 1024;
-        for (size_t i = 0; i < chunk; i++) {
-            int32_t l = stereo[(offset + i) * 2];
-            int32_t r = stereo[(offset + i) * 2 + 1];
+        if (!s_has_udp_peer) {
+            continue;
+        }
+
+        size_t frames = got / 4;
+        const int16_t *stereo = (const int16_t *)raw_stereo;
+        for (size_t i = 0; i < frames; i++) {
+            int32_t l = stereo[i * 2];
+            int32_t r = stereo[i * 2 + 1];
             mono_buf[i] = (int16_t)((l + r) >> 1);
         }
-        size_t bytes = chunk * 2;
+
+        size_t bytes = frames * 2;
         const uint8_t *src = (const uint8_t *)mono_buf;
 
-        taskENTER_CRITICAL(&s_dl_mux);
+        portENTER_CRITICAL_ISR(&s_dl_mux);
         if (s_dl_cnt + bytes > DOWNLINK_BUF_SIZE) {
             size_t drop = (s_dl_cnt + bytes) - DOWNLINK_BUF_SIZE;
             if (drop & 1) drop++;
@@ -398,139 +518,127 @@ static esp_err_t uac_output_cb(uint8_t *buf, size_t len, void *arg) {
         s_dl_wr = (s_dl_wr + bytes) % DOWNLINK_BUF_SIZE;
         s_dl_cnt += bytes;
         queued_now = s_dl_cnt;
-        taskEXIT_CRITICAL(&s_dl_mux);
-
-        offset += chunk;
+        portEXIT_CRITICAL_ISR(&s_dl_mux);
     }
 
-    if (queued_now >= DOWNLINK_BATCH_BYTES && s_udp_tx_task_handle != NULL) {
-        xTaskNotifyGive(s_udp_tx_task_handle);
-    }
-    return ESP_OK;
-}
-
-static esp_err_t uac_input_cb(uint8_t *buf, size_t len, size_t *bytes_read, void *arg) {
-    (void)arg;
-    if (!buf || len == 0) {
-        if (bytes_read) *bytes_read = 0;
-        return ESP_OK;
-    }
-
-    s_last_mic_tick = xTaskGetTickCount();
-    if (!s_mic_active) {
-        s_mic_active = true;
-        s_status_dirty = true;
-    }
-
-    if (s_tone_frames_left > 0) {
-        s_tone_frames_left--;
-        s_stat_mic_out_ok++;
-        int16_t *pcm = (int16_t *)buf;
-        size_t samples = len / 2;
-        for (size_t i = 0; i < samples; i++) {
-            pcm[i] = k_sine96[s_tone_phase % 96];
-            s_tone_phase++;
-        }
-        if (bytes_read) *bytes_read = len;
-        return ESP_OK;
-    }
-
-    taskENTER_CRITICAL(&s_uplink_mux);
-    if (!s_uplink_primed && s_uplink_cnt >= UPLINK_PREBUF_BYTES) {
-        s_uplink_primed = true;
-    }
-    if (s_uplink_primed) {
-        if (s_uplink_cnt > 11520 && s_uplink_cnt >= len + 2) {
-            // Smoothly drop 1 sample per 10ms (+0.2% speed) to absorb clock drift without overflow clicks
-            size_t first = UPLINK_BUF_SIZE - s_uplink_rd;
-            if (first > len) first = len;
-            memcpy(buf, s_uplink_buf + s_uplink_rd, first);
-            if (len > first) {
-                memcpy(buf + first, s_uplink_buf, len - first);
-            }
-            s_uplink_rd = (s_uplink_rd + len + 2) % UPLINK_BUF_SIZE;
-            s_uplink_cnt -= (len + 2);
-            s_stat_mic_out_ok++;
-            taskEXIT_CRITICAL(&s_uplink_mux);
-            if (bytes_read) *bytes_read = len;
-            return ESP_OK;
-        } else if (s_uplink_cnt < 3840 && len >= 4 && s_uplink_cnt >= len - 2) {
-            // Smoothly repeat 1 sample per 10ms (-0.2% speed) to prevent underrun clicks
-            size_t copy_len = len - 2;
-            size_t first = UPLINK_BUF_SIZE - s_uplink_rd;
-            if (first > copy_len) first = copy_len;
-            memcpy(buf, s_uplink_buf + s_uplink_rd, first);
-            if (copy_len > first) {
-                memcpy(buf + first, s_uplink_buf, copy_len - first);
-            }
-            buf[len - 2] = buf[len - 4];
-            buf[len - 1] = buf[len - 3];
-            s_uplink_rd = (s_uplink_rd + copy_len) % UPLINK_BUF_SIZE;
-            s_uplink_cnt -= copy_len;
-            s_stat_mic_out_ok++;
-            taskEXIT_CRITICAL(&s_uplink_mux);
-            if (bytes_read) *bytes_read = len;
-            return ESP_OK;
-        } else if (s_uplink_cnt >= len) {
-            size_t first = UPLINK_BUF_SIZE - s_uplink_rd;
-            if (first > len) first = len;
-            memcpy(buf, s_uplink_buf + s_uplink_rd, first);
-            if (len > first) {
-                memcpy(buf + first, s_uplink_buf, len - first);
-            }
-            s_uplink_rd = (s_uplink_rd + len) % UPLINK_BUF_SIZE;
-            s_uplink_cnt -= len;
-            s_stat_mic_out_ok++;
-            taskEXIT_CRITICAL(&s_uplink_mux);
-            if (bytes_read) *bytes_read = len;
-            return ESP_OK;
+    if (s_has_udp_peer && queued_now >= DOWNLINK_BATCH_BYTES && s_udp_tx_task_handle != NULL) {
+        BaseType_t hpw = pdFALSE;
+        vTaskNotifyGiveFromISR(s_udp_tx_task_handle, &hpw);
+        if (hpw == pdTRUE) {
+            portYIELD_FROM_ISR();
         }
     }
-    s_uplink_primed = false;
-    s_stat_mic_out_empty++;
-    taskEXIT_CRITICAL(&s_uplink_mux);
-
-    memset(buf, 0, len);
-    if (bytes_read) *bytes_read = len;
-    return ESP_OK;
+    return true;
 }
 
-static void uac_set_mute_cb(uint32_t mute, void *arg) {
+bool tud_audio_tx_done_isr(uint8_t rhport, uint16_t n_bytes_sent, uint8_t func_id, uint8_t ep_in, uint8_t cur_alt_setting) {
+    (void)rhport;
+    (void)n_bytes_sent;
+    (void)ep_in;
+    (void)cur_alt_setting;
+
+    s_last_mic_tick = xTaskGetTickCountFromISR();
+    tu_fifo_t *in_ff = tud_audio_n_get_ep_in_ff(func_id);
+    if (!in_ff) {
+        return true;
+    }
+
+    static uint8_t mic_chunk[96]; // 1ms @ 48kHz mono Int16 (48 samples)
+    const size_t chunk_len = sizeof(mic_chunk);
+
+    while (tu_fifo_count(in_ff) < 480) {
+        if (s_tone_frames_left > 0) {
+            s_tone_frames_left--;
+            s_stat_mic_out_ok++;
+            int16_t *pcm = (int16_t *)mic_chunk;
+            for (size_t i = 0; i < 48; i++) {
+                pcm[i] = k_sine96[s_tone_phase % 96];
+                s_tone_phase++;
+            }
+            tud_audio_n_write(func_id, mic_chunk, (uint16_t)chunk_len);
+            continue;
+        }
+
+        bool filled = false;
+        portENTER_CRITICAL_ISR(&s_uplink_mux);
+        if (!s_uplink_primed && s_uplink_cnt >= UPLINK_PREBUF_BYTES) {
+            s_uplink_primed = true;
+        }
+        if (s_uplink_primed) {
+            s_uplink_slip_div++;
+            bool do_slip = (s_uplink_slip_div % 10U) == 0U;
+
+            if (do_slip && s_uplink_cnt > 11520 && s_uplink_cnt >= chunk_len + 2) {
+                size_t first = UPLINK_BUF_SIZE - s_uplink_rd;
+                if (first > chunk_len) first = chunk_len;
+                memcpy(mic_chunk, s_uplink_buf + s_uplink_rd, first);
+                if (chunk_len > first) {
+                    memcpy(mic_chunk + first, s_uplink_buf, chunk_len - first);
+                }
+                s_uplink_rd = (s_uplink_rd + chunk_len + 2) % UPLINK_BUF_SIZE;
+                s_uplink_cnt -= (chunk_len + 2);
+                s_stat_mic_out_ok++;
+                filled = true;
+            } else if (do_slip && s_uplink_cnt < 3840 && s_uplink_cnt >= chunk_len - 2) {
+                size_t copy_len = chunk_len - 2;
+                size_t first = UPLINK_BUF_SIZE - s_uplink_rd;
+                if (first > copy_len) first = copy_len;
+                memcpy(mic_chunk, s_uplink_buf + s_uplink_rd, first);
+                if (copy_len > first) {
+                    memcpy(mic_chunk + first, s_uplink_buf, copy_len - first);
+                }
+                mic_chunk[chunk_len - 2] = mic_chunk[chunk_len - 4];
+                mic_chunk[chunk_len - 1] = mic_chunk[chunk_len - 3];
+                s_uplink_rd = (s_uplink_rd + copy_len) % UPLINK_BUF_SIZE;
+                s_uplink_cnt -= copy_len;
+                s_stat_mic_out_ok++;
+                filled = true;
+            } else if (s_uplink_cnt >= chunk_len) {
+                size_t first = UPLINK_BUF_SIZE - s_uplink_rd;
+                if (first > chunk_len) first = chunk_len;
+                memcpy(mic_chunk, s_uplink_buf + s_uplink_rd, first);
+                if (chunk_len > first) {
+                    memcpy(mic_chunk + first, s_uplink_buf, chunk_len - first);
+                }
+                s_uplink_rd = (s_uplink_rd + chunk_len) % UPLINK_BUF_SIZE;
+                s_uplink_cnt -= chunk_len;
+                s_stat_mic_out_ok++;
+                filled = true;
+            }
+        }
+        if (!filled) {
+            s_uplink_primed = false;
+            s_stat_mic_out_empty++;
+        }
+        portEXIT_CRITICAL_ISR(&s_uplink_mux);
+
+        if (!filled) {
+            memset(mic_chunk, 0, chunk_len);
+        }
+        if (tud_audio_n_write(func_id, mic_chunk, (uint16_t)chunk_len) != chunk_len) {
+            break;
+        }
+    }
+    return true;
+}
+
+static void usb_core1_task(void *arg) {
     (void)arg;
-    s_uac_mute = mute;
-    ESP_LOGI(TAG, "UAC mute=%lu", (unsigned long)mute);
-}
-
-static void uac_set_volume_cb(uint32_t volume, void *arg) {
-    (void)arg;
-    s_uac_volume = volume;
-    ESP_LOGI(TAG, "UAC volume=%lu", (unsigned long)volume);
-}
-
-void tud_mount_cb(void) {
-    s_usb_mounted = true;
-    s_status_dirty = true;
-    ESP_LOGI(TAG, "USB mounted");
-}
-
-void tud_umount_cb(void) {
-    s_usb_mounted = false;
-    s_spk_active = false;
-    s_mic_active = false;
-    s_status_dirty = true;
-    ESP_LOGI(TAG, "USB unmounted");
-}
-
-void tud_suspend_cb(bool remote_wakeup_en) {
-    (void)remote_wakeup_en;
-    s_spk_active = false;
-    s_mic_active = false;
-    s_status_dirty = true;
-    ESP_LOGI(TAG, "USB suspended");
-}
-
-void tud_resume_cb(void) {
-    ESP_LOGI(TAG, "USB resumed");
+    usb_phy_config_t phy_conf = {
+        .controller = USB_PHY_CTRL_OTG,
+        .otg_mode = USB_OTG_MODE_DEVICE,
+        .target = USB_PHY_TARGET_INT,
+    };
+    ESP_ERROR_CHECK(usb_new_phy(&phy_conf, &s_usb_phy));
+    if (!tusb_init()) {
+        ESP_LOGE(TAG, "tusb_init() failed");
+        vTaskDelete(NULL);
+        return;
+    }
+    ESP_LOGI(TAG, "TinyUSB UAC2 initialized on Core 1 (48kHz stereo spk + mono mic)");
+    while (1) {
+        tud_task();
+    }
 }
 
 // MARK: - Wi-Fi + mDNS
@@ -586,7 +694,7 @@ static void init_wifi(void) {
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 }
 
-// MARK: - UDP Audio Server (port 27190, 4:1 IMA-ADPCM @ 48kHz, 20ms packets)
+// MARK: - UDP Audio Server (port 27190, 48kHz lossless 16-bit PCM, 10ms packets)
 
 static void udp_rx_task(void *arg) {
     (void)arg;
@@ -634,7 +742,7 @@ static void udp_rx_task(void *arg) {
         uint8_t type = rx_pkt[2];
 
         if (type == FRAME_TYPE_TONE_TEST) {
-            s_tone_frames_left = 250; // ~2.5s @ 10ms UAC mic callback
+            s_tone_frames_left = 2500; // 2.5s @ 1ms SOF tick
             const char *ok_msg = "TONE_OK";
             sendto(sock, ok_msg, strlen(ok_msg), 0, (struct sockaddr *)&from, from_len);
             continue;
@@ -753,8 +861,8 @@ static void tcp_status_task(void *arg) {
     while (1) {
         TickType_t now = xTaskGetTickCount();
         bool usb_now = tud_mounted();
-        bool mic_now = (s_last_mic_tick != 0) && ((now - s_last_mic_tick) < pdMS_TO_TICKS(300));
-        bool spk_now = (s_last_spk_tick != 0) && ((now - s_last_spk_tick) < pdMS_TO_TICKS(400));
+        bool mic_now = s_mic_open || ((s_last_mic_tick != 0) && ((now - s_last_mic_tick) < pdMS_TO_TICKS(300)));
+        bool spk_now = s_spk_open || ((s_last_spk_tick != 0) && ((now - s_last_spk_tick) < pdMS_TO_TICKS(400)));
 
         if (usb_now != s_usb_mounted || mic_now != s_mic_active || spk_now != s_spk_active) {
             s_usb_mounted = usb_now;
@@ -961,18 +1069,7 @@ void app_main(void) {
 
     init_wifi();
 
-    uac_device_config_t uac_cfg = {
-        .output_cb = uac_output_cb,
-        .input_cb = uac_input_cb,
-        .set_mute_cb = uac_set_mute_cb,
-        .set_volume_cb = uac_set_volume_cb,
-        .cb_ctx = NULL,
-        .spk_itf_num = 1,
-        .mic_itf_num = 2,
-    };
-    ESP_ERROR_CHECK(uac_device_init(&uac_cfg));
-    ESP_LOGI(TAG, "USB Audio UAC device initialized (48kHz stereo spk + mono mic)");
-
+    xTaskCreatePinnedToCore(usb_core1_task, "usb_c1", 4096, NULL, 18, NULL, 1);
     xTaskCreatePinnedToCore(tcp_status_task, "tcp_stat", 3072, NULL, 5, NULL, 0);
     xTaskCreatePinnedToCore(tcp_server_task, "tcp_srv", 6144, NULL, 8, NULL, 0);
     xTaskCreatePinnedToCore(udp_tx_task, "udp_tx", 4096, NULL, 8, &s_udp_tx_task_handle, 0);

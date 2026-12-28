@@ -2,13 +2,6 @@
 #include "tusb.h"
 #include "uac_descriptors.h"
 
-enum {
-    ITF_NUM_AUDIO_CONTROL = 0,
-    ITF_NUM_AUDIO_STREAMING_SPK = 1,
-    ITF_NUM_AUDIO_STREAMING_MIC = 2,
-    ITF_NUM_TOTAL = 3
-};
-
 tusb_desc_device_t const desc_device = {
     .bLength            = sizeof(tusb_desc_device_t),
     .bDescriptorType    = TUSB_DESC_DEVICE,
