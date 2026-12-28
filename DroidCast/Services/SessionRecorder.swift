@@ -261,6 +261,8 @@ private final class FallbackMicCapture {
         guard !isRunning else { return }
         do {
             let session = AVAudioSession.sharedInstance()
+            // Never overwrite an active .voiceChat call session owned by VoiceBridgeClient
+            guard session.mode != .voiceChat else { return }
             try session.setCategory(
                 .playAndRecord,
                 mode: .default,

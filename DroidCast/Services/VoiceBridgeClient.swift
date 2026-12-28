@@ -391,6 +391,10 @@ final class VoiceBridgeClient: ObservableObject {
     var onVoiceAudioActiveChanged: ((Bool) -> Void)?
     var onUsbMicActiveChanged: ((Bool) -> Void)?
 
+    var isVoiceAudioOwned: Bool {
+        isVoiceSessionActive || isStartingVoiceAudio || (usbMounted && !userSuppressedAudio)
+    }
+
     private let networkQueue = DispatchQueue(label: "com.droidcast.voicebridge.net", qos: .userInteractive)
     private let jitterBuffer = DownlinkJitterBuffer()
     private let audioController: VoiceAudioEngineController
@@ -678,9 +682,6 @@ final class VoiceBridgeClient: ObservableObject {
                     usbMicActive = status.mic != 0
                     usbSpkActive = status.spk != 0
                     udpTransport.setMicStreamingEnabled(usbMicActive)
-                    if prevMic != usbMicActive {
-                        onUsbMicActiveChanged?(usbMicActive)
-                    }
 
                     if usbMounted {
                         if !userSuppressedAudio && !isVoiceSessionActive && !isStartingVoiceAudio {
@@ -689,6 +690,10 @@ final class VoiceBridgeClient: ObservableObject {
                     } else {
                         userSuppressedAudio = false
                         stopVoiceAudio()
+                    }
+
+                    if prevMic != usbMicActive {
+                        onUsbMicActiveChanged?(usbMicActive)
                     }
                 }
             }

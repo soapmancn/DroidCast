@@ -84,7 +84,7 @@ final class RemoteControlViewModel: ObservableObject {
         }
         voiceBridge.onVoiceAudioActiveChanged = { [weak self] active in
             guard let self else { return }
-            self.recorder.setVoiceBridgeActive(active)
+            self.recorder.setVoiceBridgeActive(active ? true : self.voiceBridge.isVoiceAudioOwned)
             self.audioPlayer.setSuspended(active)
             if !active && self.lastEnableAudio {
                 self.audioPlayer.setMuted(self.isMuted)
@@ -494,14 +494,14 @@ final class RemoteControlViewModel: ObservableObject {
         autoCallStopTask?.cancel()
         autoCallStopTask = nil
         isAutoCallRecording = false
-        recorder.setVoiceBridgeActive(voiceBridge.isVoiceSessionActive)
+        recorder.setVoiceBridgeActive(voiceBridge.isVoiceAudioOwned)
         if recorder.activeMode == .screen {
             recorder.stopRecording()
             return
         }
         let startBlock = { [weak self] in
             guard let self else { return }
-            self.recorder.setVoiceBridgeActive(self.voiceBridge.isVoiceSessionActive)
+            self.recorder.setVoiceBridgeActive(self.voiceBridge.isVoiceAudioOwned)
             self.playerView.fetchLatestKeyframe { [weak self] keyData, fmt in
                 Task { @MainActor [weak self] in
                     self?.recorder.startScreenRecording(initialFormat: fmt, fallbackKeyframe: keyData)
@@ -519,14 +519,14 @@ final class RemoteControlViewModel: ObservableObject {
         autoCallStopTask?.cancel()
         autoCallStopTask = nil
         isAutoCallRecording = false
-        recorder.setVoiceBridgeActive(voiceBridge.isVoiceSessionActive)
+        recorder.setVoiceBridgeActive(voiceBridge.isVoiceAudioOwned)
         if recorder.activeMode == .audio {
             recorder.stopRecording()
             return
         }
         let startBlock = { [weak self] in
             guard let self else { return }
-            self.recorder.setVoiceBridgeActive(self.voiceBridge.isVoiceSessionActive)
+            self.recorder.setVoiceBridgeActive(self.voiceBridge.isVoiceAudioOwned)
             self.recorder.startAudioRecording()
         }
         if recorder.activeMode != nil {
@@ -543,7 +543,7 @@ final class RemoteControlViewModel: ObservableObject {
             guard UserDefaults.standard.bool(forKey: "autoRecordOnCall"),
                   recorder.activeMode == nil else { return }
             isAutoCallRecording = true
-            recorder.setVoiceBridgeActive(voiceBridge.isVoiceSessionActive)
+            recorder.setVoiceBridgeActive(voiceBridge.isVoiceAudioOwned)
             recorder.startAudioRecording()
         } else if isAutoCallRecording {
             autoCallStopTask?.cancel()
