@@ -35,7 +35,9 @@ private final class AudioPlaybackController: NSObject, ObservableObject, AVAudio
         stop()
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default)
+            if session.category != .playAndRecord {
+                try session.setCategory(.playback, mode: .default)
+            }
             try session.setActive(true)
 
             let p = try AVAudioPlayer(contentsOf: item.url)
@@ -99,6 +101,10 @@ struct RecordingsLibraryView: View {
     @State private var filter: LibraryFilter = .all
     @State private var playingVideoItem: RecordingItem?
     @State private var toastMessage: String?
+    @State private var isSelecting = false
+    @State private var selectedIDs: Set<String> = []
+    @State private var itemPendingDelete: RecordingItem?
+    @State private var showBatchDeleteConfirm = false
 
     private var filteredItems: [RecordingItem] {
         switch filter {
@@ -116,7 +122,7 @@ struct RecordingsLibraryView: View {
             ZStack {
                 LiquidGlassBackground()
 
-                VStack(spacing: 14) {
+                VStack(spacing: 12) {
                     filterBar
 
                     if filteredItems.isEmpty {
@@ -136,20 +142,37 @@ struct RecordingsLibraryView: View {
                         }
                         Spacer()
                     } else {
-                        ScrollView(showsIndicators: false) {
-                            LazyVStack(spacing: 12) {
-                                ForEach(filteredItems) { item in
-                                    recordingRow(item)
-                                }
+                        List {
+                            ForEach(filteredItems) { item in
+                                recordingRow(item)
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden)
+                                    .listRowInsets(EdgeInsets(top: 6, leading: 18, bottom: 6, trailing: 18))
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                        Button(role: .destructive) {
+                                            deleteItem(item)
+                                        } label: {
+                                            Label("删除", systemImage: "trash")
+                                        }
+                                    }
                             }
-                            .padding(.horizontal, 18)
-                            .padding(.bottom, audioPlayer.currentItem != nil ? 110 : 24)
                         }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+                        .padding(.bottom, (isSelecting || audioPlayer.currentItem != nil) ? 88 : 0)
                     }
                 }
                 .padding(.top, 8)
 
-                if let activeAudio = audioPlayer.currentItem {
+                if isSelecting {
+                    VStack {
+                        Spacer()
+                        batchActionBar
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 12)
+                    }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if let activeAudio = audioPlayer.currentItem {
                     VStack {
                         Spacer()
                         audioMiniPlayer(activeAudio)
@@ -176,6 +199,19 @@ struct RecordingsLibraryView: View {
             .navigationTitle("录制记录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !filteredItems.isEmpty {
+                        Button(isSelecting ? "取消" : "选择") {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isSelecting.toggle()
+                                if !isSelecting {
+                                    selectedIDs.removeAll()
+                                }
+                            }
+                        }
+                        .foregroundStyle(isSelecting ? .white : LiquidGlassPalette.accentCyan)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") {
                         dismiss()
@@ -190,7 +226,37 @@ struct RecordingsLibraryView: View {
                 audioPlayer.stop()
             }
             .sheet(item: $playingVideoItem) { item in
-                VideoPlayerSheet(item: item)
+                VideoPlayerSheet(item: item) {
+                    deleteItem(item)
+                }
+            }
+            .confirmationDialog(
+                "确认删除这条录制记录？",
+                isPresented: Binding(
+                    get: { itemPendingDelete != nil },
+                    set: { if !$0 { itemPendingDelete = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("删除", role: .destructive) {
+                    if let target = itemPendingDelete {
+                        deleteItem(target)
+                    }
+                    itemPendingDelete = nil
+                }
+                Button("取消", role: .cancel) {
+                    itemPendingDelete = nil
+                }
+            }
+            .confirmationDialog(
+                "确认删除选中的 \(selectedIDs.count) 条录制记录？",
+                isPresented: $showBatchDeleteConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("删除 \(selectedIDs.count) 条", role: .destructive) {
+                    deleteSelected()
+                }
+                Button("取消", role: .cancel) {}
             }
         }
         .preferredColorScheme(.dark)
@@ -203,6 +269,7 @@ struct RecordingsLibraryView: View {
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         filter = option
+                        selectedIDs.removeAll()
                     }
                 } label: {
                     Text(option.rawValue)
@@ -230,10 +297,24 @@ struct RecordingsLibraryView: View {
 
     private func recordingRow(_ item: RecordingItem) -> some View {
         let isPlayingThisAudio = audioPlayer.currentItem?.id == item.id && audioPlayer.isPlaying
+        let isSelected = selectedIDs.contains(item.id)
 
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
+            if isSelecting {
+                Button {
+                    toggleSelection(item.id)
+                } label: {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 21))
+                        .foregroundStyle(isSelected ? LiquidGlassPalette.accentCyan : .white.opacity(0.45))
+                }
+                .buttonStyle(.borderless)
+            }
+
             Button {
-                if item.mode == .screen {
+                if isSelecting {
+                    toggleSelection(item.id)
+                } else if item.mode == .screen {
                     audioPlayer.stop()
                     playingVideoItem = item
                 } else {
@@ -272,17 +353,32 @@ struct RecordingsLibraryView: View {
 
                     Spacer(minLength: 4)
                 }
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
 
-            ShareLink(item: item.url) {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .liquidGlassCircle()
+            if !isSelecting {
+                ShareLink(item: item.url) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .liquidGlassCircle()
+                }
+                .buttonStyle(.borderless)
+
+                Button {
+                    itemPendingDelete = item
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(LiquidGlassPalette.danger)
+                        .frame(width: 32, height: 32)
+                        .liquidGlassCircle()
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("删除录制")
             }
-            .buttonStyle(LiquidGlassPressStyle())
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -302,16 +398,59 @@ struct RecordingsLibraryView: View {
                 Label("分享 / 导出", systemImage: "square.and.arrow.up")
             }
             Button(role: .destructive) {
-                if audioPlayer.currentItem?.id == item.id {
-                    audioPlayer.stop()
-                }
-                withAnimation {
-                    store.delete(item)
-                }
+                deleteItem(item)
             } label: {
                 Label("删除", systemImage: "trash")
             }
         }
+    }
+
+    private var batchActionBar: some View {
+        let allIDs = Set(filteredItems.map(\.id))
+        let allSelected = !allIDs.isEmpty && allIDs.isSubset(of: selectedIDs)
+
+        return HStack(spacing: 12) {
+            Button {
+                if allSelected {
+                    selectedIDs.subtract(allIDs)
+                } else {
+                    selectedIDs.formUnion(allIDs)
+                }
+            } label: {
+                Text(allSelected ? "取消全选" : "全选")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .liquidGlassCapsule()
+            }
+            .buttonStyle(LiquidGlassPressStyle())
+
+            Spacer()
+
+            Button(role: .destructive) {
+                if !selectedIDs.isEmpty {
+                    showBatchDeleteConfirm = true
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "trash")
+                    Text(selectedIDs.isEmpty ? "删除所选" : "删除所选 (\(selectedIDs.count))")
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(selectedIDs.isEmpty ? .white.opacity(0.4) : .white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(
+                    selectedIDs.isEmpty ? Color.white.opacity(0.08) : LiquidGlassPalette.danger.opacity(0.85),
+                    in: Capsule()
+                )
+            }
+            .disabled(selectedIDs.isEmpty)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .liquidGlassCard(cornerRadius: 22)
     }
 
     private func audioMiniPlayer(_ item: RecordingItem) -> some View {
@@ -362,6 +501,38 @@ struct RecordingsLibraryView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .liquidGlassCard(cornerRadius: 22)
+    }
+
+    private func toggleSelection(_ id: String) {
+        if selectedIDs.contains(id) {
+            selectedIDs.remove(id)
+        } else {
+            selectedIDs.insert(id)
+        }
+    }
+
+    private func deleteItem(_ item: RecordingItem) {
+        if audioPlayer.currentItem?.id == item.id {
+            audioPlayer.stop()
+        }
+        selectedIDs.remove(item.id)
+        withAnimation {
+            store.delete(item)
+        }
+        showToast("已删除")
+    }
+
+    private func deleteSelected() {
+        if let playingID = audioPlayer.currentItem?.id, selectedIDs.contains(playingID) {
+            audioPlayer.stop()
+        }
+        let count = selectedIDs.count
+        withAnimation {
+            store.delete(selectedIDs)
+            selectedIDs.removeAll()
+            isSelecting = false
+        }
+        showToast("已删除 \(count) 条记录")
     }
 
     private func showToast(_ msg: String) {
@@ -430,8 +601,11 @@ private struct RecordingThumbnailView: View {
 
 private struct VideoPlayerSheet: View {
     let item: RecordingItem
+    let onDelete: () -> Void
+
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
+    @State private var showDeleteConfirm = false
 
     var body: some View {
         NavigationStack {
@@ -445,9 +619,15 @@ private struct VideoPlayerSheet: View {
             .navigationTitle(item.id)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
                     ShareLink(item: item.url) {
                         Image(systemName: "square.and.arrow.up")
+                    }
+                    Button(role: .destructive) {
+                        showDeleteConfirm = true
+                    } label: {
+                        Image(systemName: "trash")
+                            .foregroundStyle(LiquidGlassPalette.danger)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -455,6 +635,15 @@ private struct VideoPlayerSheet: View {
                         dismiss()
                     }
                 }
+            }
+            .confirmationDialog("确认删除这个录屏？", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+                Button("删除", role: .destructive) {
+                    player?.pause()
+                    player = nil
+                    onDelete()
+                    dismiss()
+                }
+                Button("取消", role: .cancel) {}
             }
             .onAppear {
                 let p = AVPlayer(url: item.url)

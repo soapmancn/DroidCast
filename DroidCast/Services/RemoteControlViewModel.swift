@@ -66,6 +66,7 @@ final class RemoteControlViewModel: ObservableObject {
     private var lastVideoCodec: ScrcpyVideoCodec = .h264
     private var lastEnableAudio: Bool = true
     private let lastFrameTimestamp = AtomicTimestamp()
+    private var isUnlockTaskRunning = false
 
     var hasSavedUnlockPIN: Bool {
         !UnlockPINStore.loadPIN().isEmpty
@@ -101,6 +102,9 @@ final class RemoteControlViewModel: ObservableObject {
                 rec?.pushMicInt16Samples(samples)
             }
         )
+        recorder.onAudioSessionChanged = { [weak audio = audioPlayer] in
+            audio?.restartIfNeeded()
+        }
     }
 
     func connect(
@@ -331,7 +335,26 @@ final class RemoteControlViewModel: ObservableObject {
 
     // MARK: - Auto-Unlock, Auto Screen-Off & Controls
 
+    private func performUnlockWithVerification(
+        conn: ADBConnection,
+        pin: String,
+        swipeUp: Bool,
+        width: Int,
+        height: Int
+    ) async -> Bool {
+        try? await conn.unlockDevice(pin: pin, swipeUp: swipeUp, width: width, height: height)
+        try? await Task.sleep(nanoseconds: 650_000_000)
+        if !(await conn.isDeviceLocked()) {
+            return true
+        }
+        await conn.dismissKeyguardMenuWake()
+        try? await conn.unlockDevice(pin: pin, swipeUp: false, width: width, height: height)
+        try? await Task.sleep(nanoseconds: 650_000_000)
+        return !(await conn.isDeviceLocked())
+    }
+
     func handlePostConnectAutomation() {
+        guard !isUnlockTaskRunning else { return }
         let unlockEnabled = UserDefaults.standard.bool(forKey: "autoUnlockEnabled")
         let turnOffScreen = UserDefaults.standard.object(forKey: "autoTurnOffScreen") as? Bool ?? true
         let pin = UnlockPINStore.loadPIN()
@@ -339,38 +362,44 @@ final class RemoteControlViewModel: ObservableObject {
         let w = Int(videoSize.width)
         let h = Int(videoSize.height)
 
+        isUnlockTaskRunning = true
         Task {
+            defer { self.isUnlockTaskRunning = false }
             var isUnlocked = false
             if unlockEnabled && !pin.isEmpty, let conn = connection {
                 let locked = await conn.isDeviceLocked()
                 if locked {
                     self.unlockStatusMessage = "正在自动解锁…"
-                    try? await conn.unlockDevice(pin: pin, swipeUp: swipeUp, width: w, height: h)
-                    self.unlockStatusMessage = "已发送解锁密码"
-                    try? await Task.sleep(nanoseconds: 550_000_000)
-                }
-                isUnlocked = true
-            } else if let conn = connection {
-                let locked = await conn.isDeviceLocked()
-                if !locked {
+                    let ok = await self.performUnlockWithVerification(conn: conn, pin: pin, swipeUp: swipeUp, width: w, height: h)
+                    isUnlocked = ok
+                    self.unlockStatusMessage = ok ? "已自动解锁" : "自动解锁未成功，请点锁图标重试"
+                } else {
                     isUnlocked = true
                 }
+            } else if let conn = connection {
+                isUnlocked = !(await conn.isDeviceLocked())
             }
-            if turnOffScreen {
-                self.isScreenOff = true
-                self.sendControl(.setScreenPowerMode(.off))
-            }
+
             if isUnlocked {
+                if turnOffScreen {
+                    self.isScreenOff = true
+                    self.sendControl(.setScreenPowerMode(.off))
+                }
                 self.hideControlsToken &+= 1
             }
-            if self.unlockStatusMessage != nil {
-                try? await Task.sleep(nanoseconds: 1_400_000_000)
-                self.unlockStatusMessage = nil
+
+            if let msg = self.unlockStatusMessage {
+                let delayNs: UInt64 = msg.contains("未成功") ? 2_500_000_000 : 1_400_000_000
+                try? await Task.sleep(nanoseconds: delayNs)
+                if self.unlockStatusMessage == msg {
+                    self.unlockStatusMessage = nil
+                }
             }
         }
     }
 
     func autoUnlockIfNeeded(reTurnOffScreenAfterUnlock: Bool = false) {
+        guard !isUnlockTaskRunning else { return }
         let enabled = UserDefaults.standard.bool(forKey: "autoUnlockEnabled")
         guard enabled else { return }
         let turnOffScreen = UserDefaults.standard.object(forKey: "autoTurnOffScreen") as? Bool ?? true
@@ -380,44 +409,65 @@ final class RemoteControlViewModel: ObservableObject {
         let w = Int(videoSize.width)
         let h = Int(videoSize.height)
 
+        isUnlockTaskRunning = true
         Task {
+            defer { self.isUnlockTaskRunning = false }
             let locked = await conn.isDeviceLocked()
             guard locked else { return }
             self.unlockStatusMessage = "正在自动解锁…"
-            try? await conn.unlockDevice(pin: pin, swipeUp: swipeUp, width: w, height: h)
-            self.unlockStatusMessage = "已发送解锁密码"
-            if reTurnOffScreenAfterUnlock && turnOffScreen {
-                try? await Task.sleep(nanoseconds: 550_000_000)
-                self.isScreenOff = true
-                self.sendControl(.setScreenPowerMode(.off))
-            }
-            self.hideControlsToken &+= 1
-            try? await Task.sleep(nanoseconds: 1_400_000_000)
-            if self.unlockStatusMessage == "已发送解锁密码" {
-                self.unlockStatusMessage = nil
+            let ok = await self.performUnlockWithVerification(conn: conn, pin: pin, swipeUp: swipeUp, width: w, height: h)
+            if ok {
+                self.unlockStatusMessage = "已自动解锁"
+                if reTurnOffScreenAfterUnlock && turnOffScreen {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    self.isScreenOff = true
+                    self.sendControl(.setScreenPowerMode(.off))
+                }
+                self.hideControlsToken &+= 1
+                try? await Task.sleep(nanoseconds: 1_400_000_000)
+                if self.unlockStatusMessage == "已自动解锁" {
+                    self.unlockStatusMessage = nil
+                }
+            } else {
+                self.unlockStatusMessage = "自动解锁未成功，请点锁图标重试"
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                if self.unlockStatusMessage == "自动解锁未成功，请点锁图标重试" {
+                    self.unlockStatusMessage = nil
+                }
             }
         }
     }
 
     func unlockDeviceNow(onlyIfLocked: Bool = false) {
+        guard !isUnlockTaskRunning else { return }
         let pin = UnlockPINStore.loadPIN()
         guard !pin.isEmpty, let conn = connection else { return }
         let swipeUp = UserDefaults.standard.object(forKey: "autoUnlockSwipeUp") as? Bool ?? true
         let w = Int(videoSize.width)
         let h = Int(videoSize.height)
 
+        isUnlockTaskRunning = true
         Task {
+            defer { self.isUnlockTaskRunning = false }
             if onlyIfLocked {
                 let locked = await conn.isDeviceLocked()
                 guard locked else { return }
             }
             self.unlockStatusMessage = "正在自动解锁…"
-            try? await conn.unlockDevice(pin: pin, swipeUp: swipeUp, width: w, height: h)
-            self.unlockStatusMessage = "已发送解锁密码"
-            self.hideControlsToken &+= 1
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
-            if self.unlockStatusMessage == "已发送解锁密码" {
-                self.unlockStatusMessage = nil
+            let ok = await self.performUnlockWithVerification(conn: conn, pin: pin, swipeUp: swipeUp, width: w, height: h)
+            if ok {
+                self.unlockStatusMessage = "已自动解锁"
+                self.hideControlsToken &+= 1
+                try? await Task.sleep(nanoseconds: 1_400_000_000)
+                if self.unlockStatusMessage == "已自动解锁" {
+                    self.unlockStatusMessage = nil
+                }
+            } else {
+                self.unlockStatusMessage = "自动解锁未成功，请点锁图标重试"
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                if self.unlockStatusMessage == "自动解锁未成功，请点锁图标重试" {
+                    self.unlockStatusMessage = nil
+                }
             }
         }
     }
@@ -428,29 +478,43 @@ final class RemoteControlViewModel: ObservableObject {
     }
 
     func toggleScreenRecording() {
+        recorder.setVoiceBridgeActive(voiceBridge.isVoiceSessionActive)
         if recorder.activeMode == .screen {
             recorder.stopRecording()
             return
         }
-        if recorder.activeMode != nil {
-            recorder.stopRecording()
-        }
-        playerView.fetchLatestKeyframe { [weak self] keyData, fmt in
-            Task { @MainActor [weak self] in
-                self?.recorder.startScreenRecording(initialFormat: fmt, fallbackKeyframe: keyData)
+        let startBlock = { [weak self] in
+            guard let self else { return }
+            self.recorder.setVoiceBridgeActive(self.voiceBridge.isVoiceSessionActive)
+            self.playerView.fetchLatestKeyframe { [weak self] keyData, fmt in
+                Task { @MainActor [weak self] in
+                    self?.recorder.startScreenRecording(initialFormat: fmt, fallbackKeyframe: keyData)
+                }
             }
+        }
+        if recorder.activeMode != nil {
+            recorder.stopRecording(completion: startBlock)
+        } else {
+            startBlock()
         }
     }
 
     func toggleAudioRecording() {
+        recorder.setVoiceBridgeActive(voiceBridge.isVoiceSessionActive)
         if recorder.activeMode == .audio {
             recorder.stopRecording()
             return
         }
-        if recorder.activeMode != nil {
-            recorder.stopRecording()
+        let startBlock = { [weak self] in
+            guard let self else { return }
+            self.recorder.setVoiceBridgeActive(self.voiceBridge.isVoiceSessionActive)
+            self.recorder.startAudioRecording()
         }
-        recorder.startAudioRecording()
+        if recorder.activeMode != nil {
+            recorder.stopRecording(completion: startBlock)
+        } else {
+            startBlock()
+        }
     }
 
     func stopRecordingIfNeeded() {

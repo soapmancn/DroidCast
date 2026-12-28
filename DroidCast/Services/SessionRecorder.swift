@@ -38,19 +38,25 @@ final class RecordingsStore: ObservableObject {
     }
 
     func reload() {
+        Task { @MainActor in
+            _ = await reloadAsync()
+        }
+    }
+
+    @discardableResult
+    func reloadAsync() async -> [RecordingItem] {
         let dir = recordingsDirectory
-        Task.detached(priority: .utility) {
+        let loaded = await Task.detached(priority: .utility) { () -> [RecordingItem] in
             let fm = FileManager.default
             guard let urls = try? fm.contentsOfDirectory(
                 at: dir,
                 includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) else {
-                await MainActor.run { self.items = [] }
-                return
+                return []
             }
 
-            var loaded: [RecordingItem] = []
+            var result: [RecordingItem] = []
             for url in urls {
                 let ext = url.pathExtension.lowercased()
                 let mode: RecordingMode
@@ -69,7 +75,7 @@ final class RecordingsStore: ObservableObject {
                 let durCM = (try? await asset.load(.duration)) ?? .zero
                 let duration = durCM.isNumeric && durCM.seconds.isFinite ? max(0, durCM.seconds) : 0
 
-                loaded.append(RecordingItem(
+                result.append(RecordingItem(
                     id: url.lastPathComponent,
                     url: url,
                     mode: mode,
@@ -79,16 +85,26 @@ final class RecordingsStore: ObservableObject {
                 ))
             }
 
-            loaded.sort { $0.createdAt > $1.createdAt }
-            await MainActor.run {
-                self.items = loaded
-            }
-        }
+            result.sort { $0.createdAt > $1.createdAt }
+            return result
+        }.value
+
+        self.items = loaded
+        return loaded
     }
 
     func delete(_ item: RecordingItem) {
         try? FileManager.default.removeItem(at: item.url)
         items.removeAll { $0.id == item.id }
+    }
+
+    func delete(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let targets = items.filter { ids.contains($0.id) }
+        for item in targets {
+            try? FileManager.default.removeItem(at: item.url)
+        }
+        items.removeAll { ids.contains($0.id) }
     }
 
     func saveVideoToPhotos(url: URL) async -> Bool {
@@ -189,13 +205,16 @@ private final class FallbackMicCapture {
     private var prevSample: Float = 0
     private var hasPrev = false
 
-    func start(onSamples: @escaping ([Float]) -> Void) {
+    func start(
+        onSamples: @escaping ([Float]) -> Void,
+        onSessionChanged: (() -> Void)? = nil
+    ) {
         queue.async { [weak self] in
             guard let self, !self.isRunning else { return }
             AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
                 guard granted else { return }
                 self?.queue.async {
-                    self?.startLocked(onSamples: onSamples)
+                    self?.startLocked(onSamples: onSamples, onSessionChanged: onSessionChanged)
                 }
             }
         }
@@ -207,7 +226,10 @@ private final class FallbackMicCapture {
         }
     }
 
-    private func startLocked(onSamples: @escaping ([Float]) -> Void) {
+    private func startLocked(
+        onSamples: @escaping ([Float]) -> Void,
+        onSessionChanged: (() -> Void)?
+    ) {
         guard !isRunning else { return }
         do {
             let session = AVAudioSession.sharedInstance()
@@ -233,6 +255,7 @@ private final class FallbackMicCapture {
             try eng.start()
             engine = eng
             isRunning = true
+            onSessionChanged?()
         } catch {
             stopLocked()
         }
@@ -331,7 +354,7 @@ private final class FallbackMicCapture {
     }
 }
 
-// MARK: - AVAssetWriter Recording Core
+// MARK: - AVAssetWriter Recording Core (Zero-Rebased PTS, Wall-Clock Audio Pump)
 
 private final class RecorderCore {
     private let writerQueue = DispatchQueue(label: "com.droidcast.recorder.writer", qos: .userInitiated)
@@ -340,8 +363,10 @@ private final class RecorderCore {
     private let downlinkRing = FloatRingBuffer(capacity: 24_000)
     private let micRing = FloatRingBuffer(capacity: 24_000)
 
-    private var micLock = os_unfair_lock()
+    private var stateLock = os_unfair_lock()
     private var includeMicFlag = true
+    private var isRecordingAudioFast = false
+    private var isRecordingVideoFast = false
 
     private var activeMode: RecordingMode?
     private var outputURL: URL?
@@ -352,7 +377,9 @@ private final class RecorderCore {
     private var activeDimensions: CMVideoDimensions?
 
     private var sessionStarted = false
-    private var sessionStartPTS: CMTime = .zero
+    private var sessionStartWall: CFAbsoluteTime = 0
+    private var firstVideoHostPTS: CMTime?
+    private var hasWrittenFirstVideoFrame = false
     private var lastVideoPTS: CMTime = .zero
     private var totalAudioSamplesWritten: Int64 = 0
     private var skipPFramesUntilNextKeyframe = false
@@ -388,32 +415,49 @@ private final class RecorderCore {
     }
 
     func setIncludeMicrophone(_ enabled: Bool) {
-        os_unfair_lock_lock(&micLock)
+        os_unfair_lock_lock(&stateLock)
         includeMicFlag = enabled
-        os_unfair_lock_unlock(&micLock)
+        os_unfair_lock_unlock(&stateLock)
         if !enabled {
             micRing.clear()
         }
     }
 
     private func isMicIncluded() -> Bool {
-        os_unfair_lock_lock(&micLock)
+        os_unfair_lock_lock(&stateLock)
         let val = includeMicFlag
-        os_unfair_lock_unlock(&micLock)
+        os_unfair_lock_unlock(&stateLock)
         return val
     }
 
+    private func setFastFlags(audio: Bool, video: Bool) {
+        os_unfair_lock_lock(&stateLock)
+        isRecordingAudioFast = audio
+        isRecordingVideoFast = video
+        os_unfair_lock_unlock(&stateLock)
+    }
+
     func pushDownlinkFloatSamples(_ samples: [Float]) {
+        os_unfair_lock_lock(&stateLock)
+        let active = isRecordingAudioFast
+        os_unfair_lock_unlock(&stateLock)
+        guard active else { return }
         downlinkRing.push(samples)
     }
 
     func pushMicFloatSamples(_ samples: [Float]) {
-        guard isMicIncluded() else { return }
+        os_unfair_lock_lock(&stateLock)
+        let active = isRecordingAudioFast && includeMicFlag
+        os_unfair_lock_unlock(&stateLock)
+        guard active else { return }
         micRing.push(samples)
     }
 
     func pushMicInt16Samples(_ samples: [Int16]) {
-        guard isMicIncluded() else { return }
+        os_unfair_lock_lock(&stateLock)
+        let active = isRecordingAudioFast && includeMicFlag
+        os_unfair_lock_unlock(&stateLock)
+        guard active else { return }
         micRing.pushInt16(samples)
     }
 
@@ -437,7 +481,9 @@ private final class RecorderCore {
             self.outputURL = outputURL
             self.isStopping = false
             self.sessionStarted = false
-            self.sessionStartPTS = .zero
+            self.sessionStartWall = 0
+            self.firstVideoHostPTS = nil
+            self.hasWrittenFirstVideoFrame = false
             self.lastVideoPTS = .zero
             self.totalAudioSamplesWritten = 0
             self.skipPFramesUntilNextKeyframe = false
@@ -447,10 +493,10 @@ private final class RecorderCore {
             if mode == .audio {
                 let ok = self.setupWriterLocked(mode: .audio, outputURL: outputURL, videoFormat: nil)
                 if ok, let writer = self.writer {
-                    let now = CMClockGetTime(self.hostClock)
-                    writer.startSession(atSourceTime: now)
+                    writer.startSession(atSourceTime: .zero)
                     self.sessionStarted = true
-                    self.sessionStartPTS = now
+                    self.sessionStartWall = CFAbsoluteTimeGetCurrent()
+                    self.setFastFlags(audio: true, video: false)
                     self.startAudioMixerTimerLocked()
                 }
                 completion(ok)
@@ -463,6 +509,7 @@ private final class RecorderCore {
                         return
                     }
                 }
+                self.setFastFlags(audio: true, video: true)
                 self.startFallbackKeyframeTimerLocked()
                 completion(true)
             }
@@ -470,6 +517,11 @@ private final class RecorderCore {
     }
 
     func pushVideoSample(data: Data, formatDescription: CMVideoFormatDescription, isKeyFrame: Bool, pts: CMTime) {
+        os_unfair_lock_lock(&stateLock)
+        let active = isRecordingVideoFast
+        os_unfair_lock_unlock(&stateLock)
+        guard active else { return }
+
         writerQueue.async { [weak self] in
             guard let self, self.activeMode == .screen, !self.isStopping else { return }
 
@@ -480,21 +532,37 @@ private final class RecorderCore {
             }
             guard let writer = self.writer, let videoInput = self.videoInput else { return }
 
+            let writePTS: CMTime
             if !self.sessionStarted {
                 guard isKeyFrame else { return }
-                writer.startSession(atSourceTime: pts)
+                writer.startSession(atSourceTime: .zero)
                 self.sessionStarted = true
-                self.sessionStartPTS = pts
-                self.lastVideoPTS = pts
+                self.sessionStartWall = CFAbsoluteTimeGetCurrent()
+                self.firstVideoHostPTS = pts
+                self.hasWrittenFirstVideoFrame = false
+                self.lastVideoPTS = .zero
                 self.fallbackTimer?.cancel()
                 self.fallbackTimer = nil
                 self.startAudioMixerTimerLocked()
+                writePTS = .zero
             } else {
                 if self.skipPFramesUntilNextKeyframe {
                     if !isKeyFrame {
                         return
                     }
                     self.skipPFramesUntilNextKeyframe = false
+                }
+                if let anchor = self.firstVideoHostPTS {
+                    let elapsedSec = max(0.0, CMTimeGetSeconds(CMTimeSubtract(pts, anchor)))
+                    let rel = CMTime(seconds: elapsedSec, preferredTimescale: 600_000)
+                    if self.hasWrittenFirstVideoFrame && CMTimeCompare(rel, self.lastVideoPTS) <= 0 {
+                        writePTS = CMTimeAdd(self.lastVideoPTS, CMTime(value: 600, timescale: 600_000)) // +1ms
+                    } else {
+                        writePTS = rel
+                    }
+                } else {
+                    let elapsedSec = max(0.0, CFAbsoluteTimeGetCurrent() - self.sessionStartWall)
+                    writePTS = CMTime(seconds: elapsedSec, preferredTimescale: 600_000)
                 }
             }
 
@@ -505,13 +573,6 @@ private final class RecorderCore {
                 }
             }
 
-            let writePTS: CMTime
-            if CMTimeCompare(pts, self.lastVideoPTS) <= 0 {
-                writePTS = CMTimeAdd(self.lastVideoPTS, CMTime(value: 1, timescale: 1000))
-            } else {
-                writePTS = pts
-            }
-
             guard videoInput.isReadyForMoreMediaData else { return }
             if let sbuf = self.makeVideoSampleBuffer(
                 data: data,
@@ -520,6 +581,7 @@ private final class RecorderCore {
                 pts: writePTS
             ) {
                 if videoInput.append(sbuf) {
+                    self.hasWrittenFirstVideoFrame = true
                     self.lastVideoPTS = writePTS
                 }
             }
@@ -527,6 +589,7 @@ private final class RecorderCore {
     }
 
     func stop(completion: @escaping (Result<(URL, RecordingMode), Error>) -> Void) {
+        setFastFlags(audio: false, video: false)
         writerQueue.async { [weak self] in
             guard let self else {
                 completion(.failure(NSError(domain: "SessionRecorder", code: -1)))
@@ -549,6 +612,13 @@ private final class RecorderCore {
                 completion(.failure(NSError(domain: "SessionRecorder", code: -3, userInfo: [NSLocalizedDescriptionKey: "未收到有效音视频数据"])))
                 return
             }
+
+            // Flush remaining audio up to current wall time before finalizing
+            self.pumpAudioUpToWallClockLocked(maxChunks: 20)
+
+            let audioEndPTS = CMTime(value: self.totalAudioSamplesWritten, timescale: 48_000)
+            let endPTS = (mode == .screen) ? CMTimeMaximum(self.lastVideoPTS, audioEndPTS) : audioEndPTS
+            writer.endSession(atSourceTime: endPTS)
 
             self.videoInput?.markAsFinished()
             self.audioInput?.markAsFinished()
@@ -575,6 +645,7 @@ private final class RecorderCore {
         guard let newWriter = try? AVAssetWriter(outputURL: outputURL, fileType: fileType) else {
             return false
         }
+        newWriter.shouldOptimizeForNetworkUse = true
 
         let audioSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -611,7 +682,7 @@ private final class RecorderCore {
     private func startFallbackKeyframeTimerLocked() {
         fallbackTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: writerQueue)
-        timer.schedule(deadline: .now() + 0.8)
+        timer.schedule(deadline: .now() + 0.35)
         timer.setEventHandler { [weak self] in
             guard let self,
                   self.activeMode == .screen,
@@ -622,20 +693,24 @@ private final class RecorderCore {
                   let writer = self.writer,
                   let videoInput = self.videoInput else { return }
 
-            let now = CMClockGetTime(self.hostClock)
-            writer.startSession(atSourceTime: now)
+            let nowPTS = CMClockGetTime(self.hostClock)
+            writer.startSession(atSourceTime: .zero)
             self.sessionStarted = true
-            self.sessionStartPTS = now
-            self.lastVideoPTS = now
+            self.sessionStartWall = CFAbsoluteTimeGetCurrent()
+            self.firstVideoHostPTS = nowPTS
+            self.hasWrittenFirstVideoFrame = false
+            self.lastVideoPTS = .zero
             self.skipPFramesUntilNextKeyframe = true
             if videoInput.isReadyForMoreMediaData,
                let sbuf = self.makeVideoSampleBuffer(
                    data: keyData,
                    formatDescription: fmt,
                    isKeyFrame: true,
-                   pts: now
+                   pts: .zero
                ) {
-                videoInput.append(sbuf)
+                if videoInput.append(sbuf) {
+                    self.hasWrittenFirstVideoFrame = true
+                }
             }
             self.startAudioMixerTimerLocked()
         }
@@ -648,52 +723,68 @@ private final class RecorderCore {
         let timer = DispatchSource.makeTimerSource(queue: writerQueue)
         timer.schedule(deadline: .now() + 0.02, repeating: 0.02)
         timer.setEventHandler { [weak self] in
-            self?.pumpAudio20msLocked()
+            guard let self, !self.isStopping else { return }
+            self.pumpAudioUpToWallClockLocked(maxChunks: 6)
         }
         timer.resume()
         audioTimer = timer
     }
 
-    private func pumpAudio20msLocked() {
-        guard !isStopping,
-              sessionStarted,
+    private func pumpAudioUpToWallClockLocked(maxChunks: Int) {
+        guard sessionStarted,
               let audioInput,
-              let audioFormatDesc,
-              audioInput.isReadyForMoreMediaData else { return }
+              let audioFormatDesc else { return }
 
-        let sampleCount = 960 // 20ms @ 48kHz
-        var dlBuf = [Float](repeating: 0, count: sampleCount)
-        var micBuf = [Float](repeating: 0, count: sampleCount)
+        let elapsed = max(0.0, CFAbsoluteTimeGetCurrent() - sessionStartWall)
+        let targetSamples = Int64(elapsed * 48_000.0)
+        let chunkSamples = 960 // 20ms @ 48kHz
+        var chunksPumped = 0
 
-        dlBuf.withUnsafeMutableBufferPointer { ptr in
-            if let base = ptr.baseAddress {
-                downlinkRing.pop(count: sampleCount, into: base)
-            }
-        }
-        let mixMic = isMicIncluded()
-        if mixMic {
-            micBuf.withUnsafeMutableBufferPointer { ptr in
+        while chunksPumped < maxChunks,
+              totalAudioSamplesWritten + Int64(chunkSamples) <= targetSamples,
+              audioInput.isReadyForMoreMediaData {
+            var dlBuf = [Float](repeating: 0, count: chunkSamples)
+            var micBuf = [Float](repeating: 0, count: chunkSamples)
+
+            dlBuf.withUnsafeMutableBufferPointer { ptr in
                 if let base = ptr.baseAddress {
-                    micRing.pop(count: sampleCount, into: base)
+                    downlinkRing.pop(count: chunkSamples, into: base)
                 }
             }
-        }
-
-        let byteCount = sampleCount * 2
-        var pcmData = Data(count: byteCount)
-        pcmData.withUnsafeMutableBytes { raw in
-            let out = raw.bindMemory(to: Int16.self)
-            for i in 0..<sampleCount {
-                let sum = dlBuf[i] + (mixMic ? micBuf[i] : 0)
-                let clamped = max(-1.0, min(1.0, sum))
-                out[i] = Int16(clamped * 32767.0)
+            let mixMic = isMicIncluded()
+            if mixMic {
+                micBuf.withUnsafeMutableBufferPointer { ptr in
+                    if let base = ptr.baseAddress {
+                        micRing.pop(count: chunkSamples, into: base)
+                    }
+                }
             }
-        }
 
-        let pts = CMTimeAdd(sessionStartPTS, CMTime(value: totalAudioSamplesWritten, timescale: 48_000))
-        if let sbuf = makeAudioSampleBuffer(pcmData: pcmData, formatDescription: audioFormatDesc, sampleCount: sampleCount, pts: pts) {
+            let byteCount = chunkSamples * 2
+            var pcmData = Data(count: byteCount)
+            pcmData.withUnsafeMutableBytes { raw in
+                let out = raw.bindMemory(to: Int16.self)
+                for i in 0..<chunkSamples {
+                    let sum = dlBuf[i] + (mixMic ? micBuf[i] : 0)
+                    let clamped = max(-1.0, min(1.0, sum))
+                    out[i] = Int16(clamped * 32767.0)
+                }
+            }
+
+            let pts = CMTime(value: totalAudioSamplesWritten, timescale: 48_000)
+            guard let sbuf = makeAudioSampleBuffer(
+                pcmData: pcmData,
+                formatDescription: audioFormatDesc,
+                sampleCount: chunkSamples,
+                pts: pts
+            ) else {
+                break
+            }
             if audioInput.append(sbuf) {
-                totalAudioSamplesWritten += Int64(sampleCount)
+                totalAudioSamplesWritten += Int64(chunkSamples)
+                chunksPumped += 1
+            } else {
+                break
             }
         }
     }
@@ -811,6 +902,7 @@ private final class RecorderCore {
     }
 
     private func cleanupLocked() {
+        setFastFlags(audio: false, video: false)
         fallbackTimer?.cancel()
         fallbackTimer = nil
         audioTimer?.cancel()
@@ -824,6 +916,9 @@ private final class RecorderCore {
         fallbackKeyframeData = nil
         fallbackKeyframeFormat = nil
         sessionStarted = false
+        sessionStartWall = 0
+        firstVideoHostPTS = nil
+        hasWrittenFirstVideoFrame = false
         skipPFramesUntilNextKeyframe = false
         isStopping = false
     }
@@ -844,9 +939,12 @@ final class SessionRecorder: ObservableObject {
     @Published private(set) var statusToast: String? = nil
     @Published private(set) var lastSavedItem: RecordingItem? = nil
 
+    var onAudioSessionChanged: (() -> Void)?
+
     private let core = RecorderCore()
     private let fallbackMic = FallbackMicCapture()
     private var voiceBridgeActive = false
+    private var isStopping = false
     private var startDate: Date?
     private var uiTimer: Timer?
     private var toastTask: Task<Void, Never>?
@@ -869,6 +967,10 @@ final class SessionRecorder: ObservableObject {
     }
 
     func startScreenRecording(initialFormat: CMVideoFormatDescription?, fallbackKeyframe: Data?) {
+        guard initialFormat != nil else {
+            showToast("画面加载中，请稍后再试")
+            return
+        }
         startRecording(mode: .screen, initialFormat: initialFormat, fallbackKeyframe: fallbackKeyframe)
     }
 
@@ -876,8 +978,12 @@ final class SessionRecorder: ObservableObject {
         startRecording(mode: .audio, initialFormat: nil, fallbackKeyframe: nil)
     }
 
-    func stopRecording() {
-        guard activeMode != nil else { return }
+    func stopRecording(completion: (() -> Void)? = nil) {
+        guard activeMode != nil, !isStopping else {
+            completion?()
+            return
+        }
+        isStopping = true
         uiTimer?.invalidate()
         uiTimer = nil
         fallbackMic.stop()
@@ -887,20 +993,26 @@ final class SessionRecorder: ObservableObject {
 
         core.stop { [weak self] result in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self else {
+                    completion?()
+                    return
+                }
+                self.isStopping = false
                 switch result {
                 case .success(let (url, mode)):
-                    RecordingsStore.shared.reload()
+                    let loaded = await RecordingsStore.shared.reloadAsync()
+                    self.lastSavedItem = loaded.first { $0.url == url }
                     if mode == .screen {
                         let savedToPhotos = await RecordingsStore.shared.saveVideoToPhotos(url: url)
                         self.showToast(savedToPhotos ? "录屏已保存到相册与录制记录" : "录屏已保存到录制记录")
                     } else {
                         self.showToast("录音已保存到录制记录")
                     }
-                    self.lastSavedItem = RecordingsStore.shared.items.first { $0.url == url }
                 case .failure(let err):
                     self.showToast("录制失败：\(err.localizedDescription)")
                 }
+                self.onAudioSessionChanged?()
+                completion?()
             }
         }
     }
@@ -910,7 +1022,7 @@ final class SessionRecorder: ObservableObject {
         initialFormat: CMVideoFormatDescription?,
         fallbackKeyframe: Data?
     ) {
-        guard activeMode == nil else { return }
+        guard activeMode == nil, !isStopping else { return }
 
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd_HHmmss"
@@ -937,9 +1049,14 @@ final class SessionRecorder: ObservableObject {
 
     private func syncFallbackMicState() {
         if activeMode != nil && includeMicrophone && !voiceBridgeActive {
-            fallbackMic.start { [weak core] samples in
-                core?.pushMicFloatSamples(samples)
-            }
+            fallbackMic.start(
+                onSamples: { [weak core] samples in
+                    core?.pushMicFloatSamples(samples)
+                },
+                onSessionChanged: { [weak self] in
+                    self?.onAudioSessionChanged?()
+                }
+            )
         } else {
             fallbackMic.stop()
         }

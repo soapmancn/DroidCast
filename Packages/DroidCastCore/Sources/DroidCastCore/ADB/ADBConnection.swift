@@ -246,12 +246,27 @@ public actor ADBConnection {
 
     public static func parseDeviceLocked(from dumpsysOutput: String) -> Bool {
         if dumpsysOutput.contains("deviceLocked=true")
+            || dumpsysOutput.contains("deviceLocked=1")
             || dumpsysOutput.contains("isKeyguardShowing=true")
             || dumpsysOutput.contains("mShowingLockscreen=true")
-            || dumpsysOutput.contains("showing=true") {
+            || dumpsysOutput.contains("mDreamingLockscreen=true")
+            || dumpsysOutput.contains("isStatusBarKeyguard=true") {
             return true
         }
         return false
+    }
+
+    public static func numericPinKeycodes(_ pin: String) -> [Int]? {
+        guard !pin.isEmpty else { return nil }
+        var codes: [Int] = []
+        codes.reserveCapacity(pin.count)
+        for scalar in pin.unicodeScalars {
+            guard scalar.value >= 48 && scalar.value <= 57 else {
+                return nil
+            }
+            codes.append(7 + Int(scalar.value - 48)) // KEYCODE_0 = 7 .. KEYCODE_9 = 16
+        }
+        return codes
     }
 
     public static func shellEscapeSingleQuotes(_ text: String) -> String {
@@ -259,27 +274,46 @@ public actor ADBConnection {
     }
 
     public func isDeviceLocked() async -> Bool {
-        let cmd = "dumpsys trust 2>/dev/null | grep -m1 deviceLocked= ; dumpsys window policy 2>/dev/null | grep -E 'isKeyguardShowing|mShowingLockscreen|showing=' | head -n 4"
+        let cmd = "dumpsys window 2>/dev/null | grep -E 'mShowingLockscreen=|mDreamingLockscreen=|isStatusBarKeyguard=|isKeyguardShowing=' | head -n 8 ; dumpsys trust 2>/dev/null | grep -E 'deviceLocked=' | head -n 2"
         guard let output = try? await shell(cmd) else { return false }
         return Self.parseDeviceLocked(from: output)
     }
 
+    public func dismissKeyguardMenuWake() async {
+        _ = try? await shell("input keyevent 224")
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        _ = try? await shell("input keyevent 82")
+        try? await Task.sleep(nanoseconds: 450_000_000)
+    }
+
     public func unlockDevice(pin: String, swipeUp: Bool, width: Int, height: Int) async throws {
         guard !pin.isEmpty else { return }
-        let escaped = Self.shellEscapeSingleQuotes(pin)
-        let w = max(width, 720)
-        let h = max(height, 1280)
-        let cx = w / 2
-        let startY = (h * 4) / 5
-        let endY = h / 4
+        let fallbackW = max(width, 720)
+        let fallbackH = max(height, 1280)
+
+        // Wake display first and give HyperOS touch surface time to come online
+        _ = try? await shell("input keyevent 224")
+        try? await Task.sleep(nanoseconds: 420_000_000)
 
         if swipeUp {
-            _ = try? await shell("input keyevent 224; input swipe \(cx) \(startY) \(cx) \(endY) 180")
-            try? await Task.sleep(nanoseconds: 350_000_000)
-        } else {
-            _ = try? await shell("input keyevent 224")
+            let swipeCmd = """
+            sz=$(wm size 2>/dev/null | awk -F': ' '/Physical size|Override size/{s=$2} END{print s}')
+            w=\(fallbackW); h=\(fallbackH)
+            if [ -n "$sz" ]; then pw=${sz%x*}; ph=${sz#*x}; if [ "$pw" -gt 0 ] 2>/dev/null && [ "$ph" -gt 0 ] 2>/dev/null; then w=$pw; h=$ph; fi; fi
+            cx=$((w / 2)); sy=$((h * 4 / 5)); ey=$((h / 4))
+            input swipe "$cx" "$sy" "$cx" "$ey" 220
+            """
+            _ = try? await shell(swipeCmd)
+            try? await Task.sleep(nanoseconds: 550_000_000)
         }
-        _ = try await shell("input text \(escaped) && input keyevent 66")
+
+        if let keycodes = Self.numericPinKeycodes(pin) {
+            let seq = (keycodes + [66]).map(String.init).joined(separator: " ")
+            _ = try await shell("input keyevent \(seq)")
+        } else {
+            let escaped = Self.shellEscapeSingleQuotes(pin)
+            _ = try await shell("input text \(escaped) && input keyevent 66")
+        }
     }
 
     // MARK: - Stream Helpers

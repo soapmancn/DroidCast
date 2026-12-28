@@ -60,8 +60,15 @@ final class ADBPacketTests: XCTestCase {
 
     func testLockStateAndShellEscaping() {
         XCTAssertTrue(ADBConnection.parseDeviceLocked(from: "deviceLocked=true\nisKeyguardShowing=false"))
+        XCTAssertTrue(ADBConnection.parseDeviceLocked(from: "deviceLocked=1"))
         XCTAssertTrue(ADBConnection.parseDeviceLocked(from: "mShowingLockscreen=true"))
+        XCTAssertTrue(ADBConnection.parseDeviceLocked(from: "mDreamingLockscreen=true"))
+        XCTAssertTrue(ADBConnection.parseDeviceLocked(from: "isStatusBarKeyguard=true"))
         XCTAssertFalse(ADBConnection.parseDeviceLocked(from: "deviceLocked=false\nisKeyguardShowing=false"))
+        XCTAssertFalse(ADBConnection.parseDeviceLocked(from: "showing=true"))
+        XCTAssertEqual(ADBConnection.numericPinKeycodes("0192"), [7, 8, 16, 9])
+        XCTAssertNil(ADBConnection.numericPinKeycodes("ab12"))
+        XCTAssertNil(ADBConnection.numericPinKeycodes(""))
         XCTAssertEqual(ADBConnection.shellEscapeSingleQuotes("1234'56"), "'1234'\\''56'")
     }
 }

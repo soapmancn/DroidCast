@@ -58,6 +58,12 @@ final class PCMAudioPlayer {
                 self.startEngineIfNeeded()
             }
             guard self.isStarted else { return }
+            if !self.engine.isRunning {
+                try? self.engine.start()
+                if !self.playerNode.isPlaying {
+                    self.playerNode.play()
+                }
+            }
 
             // Drop excess queued buffers to keep audio latency under ~80ms
             if self.pendingBuffers > 6 {
@@ -115,13 +121,21 @@ final class PCMAudioPlayer {
 
     func restartIfNeeded() {
         queue.async { [weak self] in
-            guard let self, !self.suspended, self.isStarted else { return }
+            guard let self, !self.suspended else { return }
+            if !self.isStarted {
+                self.startEngineIfNeeded()
+                return
+            }
             if !self.engine.isRunning {
-                try? AVAudioSession.sharedInstance().setActive(true)
-                try? self.engine.start()
-                if !self.playerNode.isPlaying {
-                    self.playerNode.play()
+                let session = AVAudioSession.sharedInstance()
+                if session.category != .playAndRecord {
+                    try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
                 }
+                try? session.setActive(true)
+                try? self.engine.start()
+            }
+            if !self.playerNode.isPlaying {
+                self.playerNode.play()
             }
         }
     }
@@ -140,7 +154,9 @@ final class PCMAudioPlayer {
         guard !isStarted else { return }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            if session.category != .playAndRecord {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
             try session.setPreferredSampleRate(48_000)
             try session.setPreferredIOBufferDuration(0.01)
             try session.setActive(true)
