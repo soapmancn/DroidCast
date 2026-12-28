@@ -45,7 +45,7 @@ static const char *TAG = "remote-voice-usb";
 #define MAX_PAYLOAD_LEN       2048
 #define DOWNLINK_BUF_SIZE     32768
 #define UPLINK_BUF_SIZE       32768
-#define UPLINK_PREBUF_BYTES   5760   // 60ms @ 48kHz mono Int16
+#define UPLINK_PREBUF_BYTES   3840   // 40ms @ 48kHz mono Int16
 #define MAX_UPLINK_QUEUE      23040  // 240ms @ 48kHz mono Int16
 #define TRIM_UPLINK_TARGET    7680   // 80ms @ 48kHz mono Int16
 #define DOWNLINK_BATCH_BYTES  960    // 10ms @ 48kHz mono Int16 (480 samples)
@@ -122,8 +122,12 @@ static size_t s_uplink_rd = 0;
 static size_t s_uplink_wr = 0;
 static size_t s_uplink_cnt = 0;
 static bool s_uplink_primed = false;
+static uint32_t s_uplink_empty_streak = 0;
 static uint32_t s_uplink_slip_div = 0;
 static portMUX_TYPE s_uplink_mux = portMUX_INITIALIZER_UNLOCKED;
+static TaskHandle_t s_tcp_status_task_handle = NULL;
+static uint16_t s_udp_rx_seq = 0;
+static volatile bool s_has_udp_rx_seq = false;
 
 static volatile uint32_t s_stat_dl_in = 0;
 static volatile uint32_t s_stat_udp_tx = 0;
@@ -164,6 +168,8 @@ static uint16_t s_udp_tx_seq = 0;
 static usb_phy_handle_t s_usb_phy = NULL;
 static int8_t s_uac_mute[SPEAK_CHANNEL_NUM + 1] = {0};
 static int16_t s_uac_volume[SPEAK_CHANNEL_NUM + 1] = {0};
+static int8_t s_uac_mic_mute[MIC_CHANNEL_NUM + 1] = {0};
+static int16_t s_uac_mic_volume[MIC_CHANNEL_NUM + 1] = {0};
 static volatile bool s_usb_mounted = false;
 static volatile bool s_spk_open = false;
 static volatile bool s_mic_open = false;
@@ -179,6 +185,7 @@ static void flush_uplink_buf(void) {
     s_uplink_wr = 0;
     s_uplink_cnt = 0;
     s_uplink_primed = false;
+    s_uplink_empty_streak = 0;
     s_uplink_slip_div = 0;
     taskEXIT_CRITICAL(&s_uplink_mux);
 }
@@ -362,12 +369,13 @@ static bool uac_clock_set_request(audio_control_request_t const *request, uint8_
     return false;
 }
 
-static bool uac_feature_get_request(uint8_t rhport, audio_control_request_t const *request) {
+static bool uac_feature_get_request(uint8_t rhport, audio_control_request_t const *request,
+                                    uint8_t max_ch, const int8_t *mute_arr, const int16_t *vol_arr) {
     uint8_t ch = request->bChannelNumber;
-    if (ch > SPEAK_CHANNEL_NUM) ch = 0;
+    if (ch > max_ch) ch = 0;
 
     if (request->bControlSelector == AUDIO_FU_CTRL_MUTE && request->bRequest == AUDIO_CS_REQ_CUR) {
-        audio_control_cur_1_t mute1 = { .bCur = s_uac_mute[ch] };
+        audio_control_cur_1_t mute1 = { .bCur = mute_arr[ch] };
         return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &mute1, sizeof(mute1));
     }
     if (request->bControlSelector == AUDIO_FU_CTRL_VOLUME) {
@@ -378,24 +386,25 @@ static bool uac_feature_get_request(uint8_t rhport, audio_control_request_t cons
             };
             return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &range_vol, sizeof(range_vol));
         } else if (request->bRequest == AUDIO_CS_REQ_CUR) {
-            audio_control_cur_2_t cur_vol = { .bCur = tu_htole16(s_uac_volume[ch]) };
+            audio_control_cur_2_t cur_vol = { .bCur = tu_htole16(vol_arr[ch]) };
             return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &cur_vol, sizeof(cur_vol));
         }
     }
     return false;
 }
 
-static bool uac_feature_set_request(audio_control_request_t const *request, uint8_t const *buf) {
+static bool uac_feature_set_request(audio_control_request_t const *request, uint8_t const *buf,
+                                    uint8_t max_ch, int8_t *mute_arr, int16_t *vol_arr) {
     if (request->bRequest != AUDIO_CS_REQ_CUR) return false;
     uint8_t ch = request->bChannelNumber;
-    if (ch > SPEAK_CHANNEL_NUM) ch = 0;
+    if (ch > max_ch) ch = 0;
 
     if (request->bControlSelector == AUDIO_FU_CTRL_MUTE && request->wLength == sizeof(audio_control_cur_1_t)) {
-        s_uac_mute[ch] = ((audio_control_cur_1_t const *)buf)->bCur;
+        mute_arr[ch] = ((audio_control_cur_1_t const *)buf)->bCur;
         return true;
     }
     if (request->bControlSelector == AUDIO_FU_CTRL_VOLUME && request->wLength == sizeof(audio_control_cur_2_t)) {
-        s_uac_volume[ch] = ((audio_control_cur_2_t const *)buf)->bCur;
+        vol_arr[ch] = ((audio_control_cur_2_t const *)buf)->bCur;
         return true;
     }
     return false;
@@ -407,7 +416,10 @@ bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p
         return uac_clock_get_request(rhport, request);
     }
     if (request->bEntityID == UAC2_ENTITY_SPK_FEATURE_UNIT) {
-        return uac_feature_get_request(rhport, request);
+        return uac_feature_get_request(rhport, request, SPEAK_CHANNEL_NUM, s_uac_mute, s_uac_volume);
+    }
+    if (request->bEntityID == UAC2_ENTITY_MIC_FEATURE_TERMINAL) {
+        return uac_feature_get_request(rhport, request, MIC_CHANNEL_NUM, s_uac_mic_mute, s_uac_mic_volume);
     }
     return false;
 }
@@ -416,7 +428,10 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p
     (void)rhport;
     audio_control_request_t const *request = (audio_control_request_t const *)p_request;
     if (request->bEntityID == UAC2_ENTITY_SPK_FEATURE_UNIT) {
-        return uac_feature_set_request(request, buf);
+        return uac_feature_set_request(request, buf, SPEAK_CHANNEL_NUM, s_uac_mute, s_uac_volume);
+    }
+    if (request->bEntityID == UAC2_ENTITY_MIC_FEATURE_TERMINAL) {
+        return uac_feature_set_request(request, buf, MIC_CHANNEL_NUM, s_uac_mic_mute, s_uac_mic_volume);
     }
     if (request->bEntityID == UAC2_ENTITY_CLOCK) {
         return uac_clock_set_request(request, buf);
@@ -434,6 +449,7 @@ bool tud_audio_set_itf_close_EP_cb(uint8_t rhport, tusb_control_request_t const 
     } else if (itf == ITF_NUM_AUDIO_STREAMING_MIC && alt == 0) {
         s_mic_open = false;
         s_status_dirty = true;
+        if (s_tcp_status_task_handle) xTaskNotifyGive(s_tcp_status_task_handle);
     }
     return true;
 }
@@ -455,6 +471,7 @@ bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_reques
         }
         s_mic_open = true;
         s_status_dirty = true;
+        if (s_tcp_status_task_handle) xTaskNotifyGive(s_tcp_status_task_handle);
     }
     return true;
 }
@@ -606,8 +623,13 @@ bool tud_audio_tx_done_isr(uint8_t rhport, uint16_t n_bytes_sent, uint8_t func_i
                 filled = true;
             }
         }
-        if (!filled) {
-            s_uplink_primed = false;
+        if (filled) {
+            s_uplink_empty_streak = 0;
+        } else {
+            s_uplink_empty_streak++;
+            if (s_uplink_empty_streak >= 40) {
+                s_uplink_primed = false;
+            }
             s_stat_mic_out_empty++;
         }
         portEXIT_CRITICAL_ISR(&s_uplink_mux);
@@ -726,8 +748,9 @@ static void udp_rx_task(void *arg) {
     }
     ESP_LOGI(TAG, "UDP audio listening on port %d", UDP_PORT);
 
-    static uint8_t rx_pkt[1024];
+    static uint8_t rx_pkt[1200];
     static int16_t decoded_pcm[1024];
+    __attribute__((aligned(4))) static int16_t udp_raw_pcm[600];
 
     while (1) {
         struct sockaddr_in from = {0};
@@ -777,6 +800,9 @@ static void udp_rx_task(void *arg) {
         }
 
         if (type == FRAME_TYPE_UDP_HELLO || type == FRAME_TYPE_UPLINK) {
+            if (type == FRAME_TYPE_UDP_HELLO) {
+                s_has_udp_rx_seq = false;
+            }
             if (xSemaphoreTake(s_udp_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
                 s_udp_peer = from;
                 s_has_udp_peer = true;
@@ -784,9 +810,31 @@ static void udp_rx_task(void *arg) {
             }
         }
 
-        if (type == FRAME_TYPE_UPLINK && n > 10) {
-            size_t samples = adpcm_decode_block(rx_pkt + 6, (size_t)(n - 6), decoded_pcm, 1024);
-            handle_uplink_samples(decoded_pcm, samples);
+        if (type == FRAME_TYPE_UPLINK && n > 6) {
+            uint8_t flags = rx_pkt[3];
+            uint16_t seq = (uint16_t)rx_pkt[4] | ((uint16_t)rx_pkt[5] << 8);
+            if (s_has_udp_rx_seq) {
+                int16_t delta = (int16_t)(seq - s_udp_rx_seq);
+                if (delta <= 0 && delta > -100) {
+                    continue;
+                }
+            }
+            s_udp_rx_seq = seq;
+            s_has_udp_rx_seq = true;
+
+            if ((flags & 0x08) != 0) {
+                size_t pcm_bytes = (size_t)(n - 6) & ~((size_t)1U);
+                if (pcm_bytes > sizeof(udp_raw_pcm)) {
+                    pcm_bytes = sizeof(udp_raw_pcm);
+                }
+                if (pcm_bytes >= 2) {
+                    memcpy(udp_raw_pcm, rx_pkt + 6, pcm_bytes);
+                    handle_uplink_samples(udp_raw_pcm, pcm_bytes / 2);
+                }
+            } else if (n > 10) {
+                size_t samples = adpcm_decode_block(rx_pkt + 6, (size_t)(n - 6), decoded_pcm, 1024);
+                handle_uplink_samples(decoded_pcm, samples);
+            }
         }
     }
 }
@@ -899,7 +947,7 @@ static void tcp_status_task(void *arg) {
                      (unsigned long)s_stat_mic_out_empty,
                      (unsigned)ul_q);
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
     }
 }
 
@@ -948,7 +996,7 @@ static void tcp_server_task(void *arg) {
 
     __attribute__((aligned(4))) static uint8_t f_payload[MAX_PAYLOAD_LEN];
     static int16_t tcp_decoded_pcm[1024];
-    uint8_t rx_buf[512];
+    static uint8_t rx_buf[2048];
 
     while (1) {
         struct sockaddr_in client_addr;
@@ -971,6 +1019,7 @@ static void tcp_server_task(void *arg) {
             xSemaphoreGive(s_sock_mutex);
         }
         ESP_LOGI(TAG, "iPhone client connected");
+        s_has_udp_rx_seq = false;
 
         int st = ST_MAGIC_0;
         uint8_t f_type = 0, f_flags = 0, f_csum = 0;
@@ -1018,13 +1067,21 @@ static void tcp_server_task(void *arg) {
                             st = ST_PAYLOAD;
                         }
                         break;
-                    case ST_PAYLOAD:
-                        f_payload[f_idx++] = b;
-                        f_csum ^= b;
+                    case ST_PAYLOAD: {
+                        uint16_t rem = f_len - f_idx;
+                        int avail = n - i;
+                        uint16_t copy_n = (avail < (int)rem) ? (uint16_t)avail : rem;
+                        memcpy(f_payload + f_idx, rx_buf + i, copy_n);
+                        for (uint16_t j = 0; j < copy_n; j++) {
+                            f_csum ^= rx_buf[i + j];
+                        }
+                        f_idx += copy_n;
+                        i += (int)copy_n - 1;
                         if (f_idx >= f_len) {
                             st = ST_CSUM;
                         }
                         break;
+                    }
                     case ST_CSUM:
                         if (b == f_csum) {
                             if (f_type == FRAME_TYPE_UPLINK && f_len > 0) {
@@ -1070,7 +1127,7 @@ void app_main(void) {
     init_wifi();
 
     xTaskCreatePinnedToCore(usb_core1_task, "usb_c1", 4096, NULL, 18, NULL, 1);
-    xTaskCreatePinnedToCore(tcp_status_task, "tcp_stat", 3072, NULL, 5, NULL, 0);
+    xTaskCreatePinnedToCore(tcp_status_task, "tcp_stat", 3072, NULL, 5, &s_tcp_status_task_handle, 0);
     xTaskCreatePinnedToCore(tcp_server_task, "tcp_srv", 6144, NULL, 8, NULL, 0);
     xTaskCreatePinnedToCore(udp_tx_task, "udp_tx", 4096, NULL, 8, &s_udp_tx_task_handle, 0);
     xTaskCreatePinnedToCore(udp_rx_task, "udp_rx", 4096, NULL, 8, NULL, 0);

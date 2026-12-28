@@ -147,11 +147,13 @@ private final class VoiceUDPTransport {
     private var tcpConnection: NWConnection?
     private var keepaliveTimer: DispatchSourceTimer?
     private var txSeq: UInt16 = 0
+    private var ulTxSeq: UInt16 = 0
     private var lastRxSeq: UInt16 = 0
     private var hasRxSeq = false
     private var active = false
     private var micMuted = false
     private var isVoiceActive = false
+    private var micStreamingEnabled = false
 
     private static let udpPort: UInt16 = 27190
     private static let typeDownlink: UInt8 = 0x01
@@ -177,6 +179,16 @@ private final class VoiceUDPTransport {
             self?.isVoiceActive = isActive
             if isActive {
                 self?.adpcm.resetEncoder()
+            }
+        }
+    }
+
+    func setMicStreamingEnabled(_ enabled: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.micStreamingEnabled = enabled
+            if enabled {
+                self.ulTxSeq = 0
             }
         }
     }
@@ -214,35 +226,33 @@ private final class VoiceUDPTransport {
 
     func sendUplinkSamples(_ samples: [Int16]) {
         queue.async { [weak self] in
-            guard let self, self.isVoiceActive, !self.micMuted, let tcp = self.tcpConnection else { return }
+            guard let self,
+                  self.isVoiceActive,
+                  self.micStreamingEnabled,
+                  !self.micMuted,
+                  self.active,
+                  let conn = self.connection else { return }
             let byteCount = samples.count * 2
-            guard byteCount > 0, byteCount <= 2048 else { return }
+            guard byteCount > 0, byteCount <= 1152 else { return }
 
-            let fType: UInt8 = Self.typeUplink
-            let fFlags: UInt8 = 0x04 // bit2=48kHz, raw lossless Int16 LE PCM
-            let lenLo = UInt8(byteCount & 0xFF)
-            let lenHi = UInt8((byteCount >> 8) & 0xFF)
+            let seq = self.ulTxSeq
+            self.ulTxSeq &+= 1
 
-            var frame = Data(capacity: 7 + byteCount)
-            frame.append(0xAA)
-            frame.append(0x55)
-            frame.append(fType)
-            frame.append(fFlags)
-            frame.append(lenLo)
-            frame.append(lenHi)
+            var pkt = Data(capacity: 6 + byteCount)
+            pkt.append(0xAA)
+            pkt.append(0x55)
+            pkt.append(Self.typeUplink)
+            pkt.append(0x04 | 0x08) // bit2=48kHz, bit3=raw lossless Int16 LE PCM
+            pkt.append(UInt8(seq & 0xFF))
+            pkt.append(UInt8((seq >> 8) & 0xFF))
 
-            var csum: UInt8 = fType ^ fFlags ^ lenLo ^ lenHi
             for s in samples {
                 let u = UInt16(bitPattern: s.littleEndian)
-                let lo = UInt8(u & 0xFF)
-                let hi = UInt8((u >> 8) & 0xFF)
-                frame.append(lo)
-                frame.append(hi)
-                csum ^= lo ^ hi
+                pkt.append(UInt8(u & 0xFF))
+                pkt.append(UInt8((u >> 8) & 0xFF))
             }
-            frame.append(csum)
 
-            tcp.send(content: frame, completion: .contentProcessed { _ in })
+            conn.send(content: pkt, completion: .contentProcessed { _ in })
         }
     }
 
@@ -259,6 +269,7 @@ private final class VoiceUDPTransport {
         active = true
         hasRxSeq = false
         txSeq = 0
+        ulTxSeq = 0
         adpcm.resetEncoder()
 
         conn.stateUpdateHandler = { [weak self] state in
@@ -425,6 +436,7 @@ final class VoiceBridgeClient: ObservableObject {
         connection?.cancel()
         connection = nil
         udpTransport.setTCPConnection(nil)
+        udpTransport.setMicStreamingEnabled(false)
         udpTransport.stop()
         stopVoiceAudio()
         bridgeConnected = false
@@ -558,6 +570,7 @@ final class VoiceBridgeClient: ObservableObject {
         guard connection === conn else { return }
         connection = nil
         udpTransport.setTCPConnection(nil)
+        udpTransport.setMicStreamingEnabled(false)
         udpTransport.stop()
         bridgeConnected = false
         usbMounted = false
@@ -636,6 +649,7 @@ final class VoiceBridgeClient: ObservableObject {
                     usbMounted = status.usb != 0
                     usbMicActive = status.mic != 0
                     usbSpkActive = status.spk != 0
+                    udpTransport.setMicStreamingEnabled(usbMicActive)
 
                     if usbMounted {
                         if !userSuppressedAudio && !isVoiceSessionActive && !isStartingVoiceAudio {

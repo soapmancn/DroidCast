@@ -23,7 +23,7 @@ extern "C" {
 
 #define CFG_TUD_AUDIO_ENABLE_EP_IN                          1
 #define CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL                    0
-#define CFG_TUD_AUDIO_FUNC_1_FORMAT_1_EP_SZ_IN              ((CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE / 1000 * CFG_TUD_AUDIO_FUNC_1_FORMAT_1_FRAME_SZ_TX) + CFG_TUD_AUDIO_FUNC_1_FORMAT_1_FRAME_SZ_TX)
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_1_EP_SZ_IN              (CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE / 1000 * CFG_TUD_AUDIO_FUNC_1_FORMAT_1_FRAME_SZ_TX)
 #define CFG_TUD_AUDIO_FUNC_1_EP_IN_SW_BUF_SZ                (CFG_TUD_AUDIO_FUNC_1_FORMAT_1_EP_SZ_IN * 16)
 #define CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX                   CFG_TUD_AUDIO_FUNC_1_FORMAT_1_EP_SZ_IN
 
@@ -32,7 +32,7 @@ extern "C" {
 #define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ               (CFG_TUD_AUDIO_FUNC_1_FORMAT_1_EP_SZ_OUT * 16)
 #define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX                  CFG_TUD_AUDIO_FUNC_1_FORMAT_1_EP_SZ_OUT
 
-#define CFG_TUD_AUDIO_FUNC_1_N_AS_INT                       1
+#define CFG_TUD_AUDIO_FUNC_1_N_AS_INT                       2
 #define CFG_TUD_AUDIO_FUNC_1_CTRL_BUF_SZ                    64
 
 #ifdef __cplusplus
