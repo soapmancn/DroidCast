@@ -14,7 +14,7 @@ final class H264PlayerUIView: UIView, @unchecked Sendable {
 
     var videoSize: CGSize = CGSize(width: 1080, height: 2400)
     var videoCodec: ScrcpyVideoCodec = .h264
-    var onTouch: ((AndroidMotionAction, Int32, Int32) -> Void)?
+    var onTouch: ((AndroidMotionAction, UInt64, Int32, Int32) -> Void)?
     var onVideoSizeChanged: ((CGSize) -> Void)?
     var onFPSUpdated: ((Int) -> Void)?
     var onVideoSampleForRecording: ((Data, CMVideoFormatDescription, Bool, CMTime) -> Void)?
@@ -29,6 +29,8 @@ final class H264PlayerUIView: UIView, @unchecked Sendable {
     private var lastKeyFrameFormat: CMVideoFormatDescription?
     private var needsKeyframe = false
     private var displayLink: CADisplayLink?
+    private var activePointers: [ObjectIdentifier: UInt64] = [:]
+    private var nextPointerId: UInt64 = 1
 
     private var frameCountWindow = 0
     private var lastFPSReportTime = CFAbsoluteTimeGetCurrent()
@@ -36,7 +38,7 @@ final class H264PlayerUIView: UIView, @unchecked Sendable {
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
-        isMultipleTouchEnabled = false
+        isMultipleTouchEnabled = true
         displayLayer.videoGravity = .resizeAspect
         configureTimebase()
     }
@@ -105,6 +107,7 @@ final class H264PlayerUIView: UIView, @unchecked Sendable {
     }
 
     func flush() {
+        activePointers.removeAll()
         decodeQueue.async { [weak self] in
             guard let self else { return }
             self.displayLayer.flushAndRemoveImage()
@@ -350,31 +353,56 @@ final class H264PlayerUIView: UIView, @unchecked Sendable {
         )
     }
 
+    private func allocatePointerId(for touch: UITouch) -> UInt64 {
+        let key = ObjectIdentifier(touch)
+        if let existing = activePointers[key] {
+            return existing
+        }
+        let pid = nextPointerId
+        nextPointerId = (nextPointerId == UInt64.max - 10) ? 1 : (nextPointerId + 1)
+        activePointers[key] = pid
+        return pid
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first, let (x, y) = mapPoint(touch.location(in: self)) else { return }
-        onTouch?(.down, x, y)
+        for touch in touches {
+            guard let (x, y) = mapPoint(touch.location(in: self)) else { continue }
+            let pid = allocatePointerId(for: touch)
+            onTouch?(.down, pid, x, y)
+        }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first, let (x, y) = mapPoint(touch.location(in: self)) else { return }
-        onTouch?(.move, x, y)
+        for touch in touches {
+            guard let (x, y) = mapPoint(touch.location(in: self)) else { continue }
+            let pid = allocatePointerId(for: touch)
+            onTouch?(.move, pid, x, y)
+        }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first, let (x, y) = mapPoint(touch.location(in: self)) else { return }
-        onTouch?(.up, x, y)
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            let pid = activePointers.removeValue(forKey: key) ?? nextPointerId
+            guard let (x, y) = mapPoint(touch.location(in: self)) else { continue }
+            onTouch?(.up, pid, x, y)
+        }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first, let (x, y) = mapPoint(touch.location(in: self)) else { return }
-        onTouch?(.up, x, y)
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            let pid = activePointers.removeValue(forKey: key) ?? nextPointerId
+            guard let (x, y) = mapPoint(touch.location(in: self)) else { continue }
+            onTouch?(.up, pid, x, y)
+        }
     }
 }
 
 struct H264DisplayView: UIViewRepresentable {
     let playerView: H264PlayerUIView
     let videoSize: CGSize
-    let onTouch: (AndroidMotionAction, Int32, Int32) -> Void
+    let onTouch: (AndroidMotionAction, UInt64, Int32, Int32) -> Void
 
     func makeUIView(context: Context) -> H264PlayerUIView {
         playerView.onTouch = onTouch

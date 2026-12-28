@@ -21,8 +21,8 @@ struct RemoteScreenView: View {
             H264DisplayView(
                 playerView: viewModel.playerView,
                 videoSize: viewModel.videoSize
-            ) { action, x, y in
-                viewModel.sendTouch(action: action, x: x, y: y)
+            ) { action, pointerId, x, y in
+                viewModel.sendTouch(action: action, pointerId: pointerId, x: x, y: y)
             }
             .ignoresSafeArea()
 
@@ -97,7 +97,9 @@ struct RemoteScreenView: View {
             }
         }
         .sheet(isPresented: $showRecordingsSheet) {
-            RecordingsLibraryView()
+            RecordingsLibraryView(onDismiss: {
+                viewModel.voiceBridge.restoreVoiceAudioSessionIfActive()
+            })
         }
     }
 

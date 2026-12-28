@@ -2,7 +2,6 @@ name: Build iOS IPA
 
 on:
   push:
-    branches: [ main ]
     tags: [ 'v*' ]
   workflow_dispatch:
 
@@ -22,13 +21,23 @@ jobs:
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           xcodebuild -version
 
+      - name: Cache SwiftPM & DroidCastCore build
+        uses: actions/cache@v4
+        with:
+          path: |
+            Packages/DroidCastCore/.build
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-spm-${{ hashFiles('Packages/DroidCastCore/Package.resolved', 'Packages/DroidCastCore/Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
       - name: Run DroidCastCore unit tests
         run: |
           cd Packages/DroidCastCore
           swift test
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: command -v xcodegen >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
 
       - name: Generate Xcode project
         run: xcodegen generate

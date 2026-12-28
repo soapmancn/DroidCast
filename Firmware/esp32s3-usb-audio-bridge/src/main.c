@@ -15,6 +15,9 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "esp_ota_ops.h"
+#include "esp_http_server.h"
+#include "esp_system.h"
 #include "mdns.h"
 #include "esp_private/usb_phy.h"
 #include "tusb.h"
@@ -158,6 +161,7 @@ static const int16_t k_sine96[96] = {
 static SemaphoreHandle_t s_sock_mutex = NULL;
 static volatile int s_client_sock = -1;
 static bool s_mdns_started = false;
+static httpd_handle_t s_ota_server = NULL;
 
 static SemaphoreHandle_t s_udp_mutex = NULL;
 static volatile int s_udp_sock = -1;
@@ -679,6 +683,136 @@ static void start_mdns_once(void) {
     }
 }
 
+static void ota_reboot_task(void *arg) {
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(400));
+    esp_restart();
+}
+
+static esp_err_t ota_status_get_handler(httpd_req_t *req) {
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    char json[384];
+    int n = snprintf(
+        json, sizeof(json),
+        "{\"mode\":\"usb\",\"part\":\"%s\",\"heap\":%lu,\"usb\":%d,\"spk\":%d,\"mic\":%d,\"dl\":%lu,\"tx\":%lu,\"ul\":%lu,\"pk\":%ld,\"mo\":%lu,\"me\":%lu}",
+        running ? running->label : "unknown",
+        (unsigned long)esp_get_free_heap_size(),
+        s_usb_mounted ? 1 : 0,
+        s_spk_active ? 1 : 0,
+        s_mic_active ? 1 : 0,
+        (unsigned long)s_stat_dl_in,
+        (unsigned long)s_stat_udp_tx,
+        (unsigned long)s_stat_ul_rx,
+        (long)s_stat_ul_peak_max,
+        (unsigned long)s_stat_mic_out_ok,
+        (unsigned long)s_stat_mic_out_empty
+    );
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, json, n > 0 ? n : 0);
+}
+
+static esp_err_t ota_upload_post_handler(httpd_req_t *req) {
+    if (req->content_len <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty firmware");
+        return ESP_FAIL;
+    }
+
+    const esp_partition_t *update_part = esp_ota_get_next_update_partition(NULL);
+    if (!update_part) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no OTA partition");
+        return ESP_FAIL;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(4096);
+    if (!buf) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
+        return ESP_FAIL;
+    }
+
+    esp_ota_handle_t ota_handle = 0;
+    esp_err_t err = esp_ota_begin(update_part, OTA_WITH_SEQUENTIAL_WRITES, &ota_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
+        free(buf);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota_begin failed");
+        return ESP_FAIL;
+    }
+
+    int remaining = req->content_len;
+    ESP_LOGI(TAG, "OTA started -> %s (%d bytes)", update_part->label, remaining);
+    while (remaining > 0) {
+        int to_read = remaining > 4096 ? 4096 : remaining;
+        int got = httpd_req_recv(req, (char *)buf, to_read);
+        if (got == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (got <= 0) {
+            esp_ota_abort(ota_handle);
+            free(buf);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "recv failed");
+            return ESP_FAIL;
+        }
+        err = esp_ota_write(ota_handle, buf, (size_t)got);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_ota_write failed: %s", esp_err_to_name(err));
+            esp_ota_abort(ota_handle);
+            free(buf);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota_write failed");
+            return ESP_FAIL;
+        }
+        remaining -= got;
+    }
+    free(buf);
+
+    err = esp_ota_end(ota_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_end failed: %s", esp_err_to_name(err));
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota_end failed");
+        return ESP_FAIL;
+    }
+    err = esp_ota_set_boot_partition(update_part);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "set_boot failed");
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "OTA complete -> rebooting into %s", update_part->label);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"ok\":true}");
+    xTaskCreatePinnedToCore(ota_reboot_task, "ota_rst", 2048, NULL, 5, NULL, 0);
+    return ESP_OK;
+}
+
+static void start_ota_http_server_once(void) {
+    if (s_ota_server != NULL) return;
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.server_port = 8080;
+    cfg.stack_size = 6144;
+    cfg.core_id = 0;
+    cfg.task_priority = 4;
+    cfg.recv_wait_timeout = 15;
+    cfg.send_wait_timeout = 10;
+
+    if (httpd_start(&s_ota_server, &cfg) == ESP_OK) {
+        httpd_uri_t status_uri = {
+            .uri = "/status",
+            .method = HTTP_GET,
+            .handler = ota_status_get_handler,
+            .user_ctx = NULL
+        };
+        httpd_uri_t ota_uri = {
+            .uri = "/ota",
+            .method = HTTP_POST,
+            .handler = ota_upload_post_handler,
+            .user_ctx = NULL
+        };
+        httpd_register_uri_handler(s_ota_server, &status_uri);
+        httpd_register_uri_handler(s_ota_server, &ota_uri);
+        ESP_LOGI(TAG, "OTA HTTP server started on port %d (/status, /ota)", cfg.server_port);
+    }
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
     (void)arg;
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
@@ -691,6 +825,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "GOT_IP: " IPSTR, IP2STR(&ev->ip_info.ip));
         start_mdns_once();
+        start_ota_http_server_once();
     }
 }
 
@@ -1115,6 +1250,8 @@ static void tcp_server_task(void *arg) {
 }
 
 void app_main(void) {
+    esp_ota_mark_app_valid_cancel_rollback();
+
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();

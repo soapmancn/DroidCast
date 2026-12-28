@@ -108,10 +108,57 @@ final class LANDiscoveryService: ObservableObject {
     }
 
     private func upsertDiscovered(_ device: DiscoveredDevice) {
-        if let idx = discoveredDevices.firstIndex(where: { $0.id == device.id }) {
+        if let idx = discoveredDevices.firstIndex(where: { $0.id == device.id || (!$0.isManual && $0.name == device.name && $0.isTLS == device.isTLS) }) {
             discoveredDevices[idx] = device
         } else {
             discoveredDevices.append(device)
+        }
+
+        // Auto-rebind saved wireless-debugging devices when Android assigns a new random port
+        if let savedIdx = savedDevices.firstIndex(where: { saved in
+            guard !saved.isManual && saved.isTLS == device.isTLS else { return false }
+            return saved.name == device.name || saved.host == device.host
+        }) {
+            let saved = savedDevices[savedIdx]
+            if saved.host != device.host || saved.port != device.port {
+                savedDevices[savedIdx] = DiscoveredDevice(
+                    name: device.name,
+                    host: device.host,
+                    port: device.port,
+                    isManual: false,
+                    isTLS: device.isTLS,
+                    lastConnected: saved.lastConnected
+                )
+                persistSavedDevices()
+            }
+        }
+    }
+
+    func resolveLatestEndpoint(for device: DiscoveredDevice) -> DiscoveredDevice {
+        if let exact = discoveredDevices.first(where: { $0.id == device.id }) {
+            return exact
+        }
+        if !device.isManual,
+           let matched = discoveredDevices.first(where: { $0.isTLS == device.isTLS && ($0.name == device.name || $0.host == device.host) }) {
+            return DiscoveredDevice(
+                name: matched.name,
+                host: matched.host,
+                port: matched.port,
+                isManual: false,
+                isTLS: matched.isTLS,
+                lastConnected: device.lastConnected
+            )
+        }
+        return device
+    }
+
+    func isDeviceOnline(_ device: DiscoveredDevice) -> Bool {
+        discoveredDevices.contains { discovered in
+            if discovered.id == device.id { return true }
+            if !device.isManual && discovered.isTLS == device.isTLS {
+                return discovered.name == device.name || discovered.host == device.host
+            }
+            return false
         }
     }
 
@@ -128,7 +175,10 @@ final class LANDiscoveryService: ObservableObject {
     func saveDevice(_ device: DiscoveredDevice) {
         var updated = device
         updated.lastConnected = Date()
-        if let idx = savedDevices.firstIndex(where: { $0.id == updated.id }) {
+        if let idx = savedDevices.firstIndex(where: { existing in
+            if existing.id == updated.id { return true }
+            return !existing.isManual && !updated.isManual && existing.isTLS == updated.isTLS && existing.name == updated.name
+        }) {
             savedDevices[idx] = updated
         } else {
             savedDevices.insert(updated, at: 0)

@@ -73,7 +73,7 @@ struct DeviceListView: View {
                             } else {
                                 VStack(spacing: 12) {
                                     ForEach(discovery.savedDevices) { device in
-                                        let isOnline = discovery.discoveredDevices.contains { $0.id == device.id }
+                                        let isOnline = discovery.isDeviceOnline(device)
                                         deviceCard(device, isOnline: isOnline, isSaved: true)
                                     }
                                 }
@@ -194,11 +194,12 @@ struct DeviceListView: View {
     }
 
     private func connect(to device: DiscoveredDevice) {
-        discovery.saveDevice(device)
-        selectedDevice = device
+        let target = discovery.resolveLatestEndpoint(for: device)
+        discovery.saveDevice(target)
+        selectedDevice = target
         let codec = ScrcpyVideoCodec(rawValue: videoCodecRaw) ?? .h265
         viewModel.connect(
-            to: device,
+            to: target,
             maxSize: maxResolution,
             bitRate: bitRateMbps * 1_000_000,
             maxFps: maxFps,

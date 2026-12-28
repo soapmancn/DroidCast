@@ -122,6 +122,8 @@ private final class AudioPlaybackController: NSObject, ObservableObject, AVAudio
 }
 
 struct RecordingsLibraryView: View {
+    var onDismiss: (() -> Void)? = nil
+
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var store = RecordingsStore.shared
     @StateObject private var audioPlayer = AudioPlaybackController()
@@ -133,6 +135,8 @@ struct RecordingsLibraryView: View {
     @State private var selectedIDs: Set<String> = []
     @State private var itemPendingDelete: RecordingItem?
     @State private var showBatchDeleteConfirm = false
+    @State private var itemPendingRename: RecordingItem?
+    @State private var renameText = ""
 
     private var filteredItems: [RecordingItem] {
         switch filter {
@@ -145,6 +149,35 @@ struct RecordingsLibraryView: View {
         }
     }
 
+    private var filteredTotalBytes: Int64 {
+        filteredItems.reduce(0) { $0 + $1.fileSize }
+    }
+
+    private var groupedSections: [(title: String, items: [RecordingItem])] {
+        let cal = Calendar.current
+        let df = DateFormatter()
+        df.dateFormat = "yyyy年MM月dd日"
+
+        var buckets: [(key: Date, title: String, items: [RecordingItem])] = []
+        for item in filteredItems {
+            let day = cal.startOfDay(for: item.createdAt)
+            let title: String
+            if cal.isDateInToday(item.createdAt) {
+                title = "今天"
+            } else if cal.isDateInYesterday(item.createdAt) {
+                title = "昨天"
+            } else {
+                title = df.string(from: item.createdAt)
+            }
+            if let idx = buckets.firstIndex(where: { $0.key == day }) {
+                buckets[idx].items.append(item)
+            } else {
+                buckets.append((day, title, [item]))
+            }
+        }
+        return buckets.map { ($0.title, $0.items) }
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -152,6 +185,16 @@ struct RecordingsLibraryView: View {
 
                 VStack(spacing: 12) {
                     filterBar
+
+                    if !filteredItems.isEmpty {
+                        HStack {
+                            Text("共 \(filteredItems.count) 条 · 总计 \(ByteCountFormatter.string(fromByteCount: filteredTotalBytes, countStyle: .file))")
+                                .font(.caption)
+                                .foregroundStyle(LiquidGlassPalette.tertiaryText)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 20)
+                    }
 
                     if filteredItems.isEmpty {
                         Spacer()
@@ -171,18 +214,28 @@ struct RecordingsLibraryView: View {
                         Spacer()
                     } else {
                         List {
-                            ForEach(filteredItems) { item in
-                                recordingRow(item)
-                                    .listRowBackground(Color.clear)
-                                    .listRowSeparator(.hidden)
-                                    .listRowInsets(EdgeInsets(top: 6, leading: 18, bottom: 6, trailing: 18))
-                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                        Button(role: .destructive) {
-                                            deleteItem(item)
-                                        } label: {
-                                            Label("删除", systemImage: "trash")
-                                        }
+                            ForEach(groupedSections, id: \.title) { section in
+                                Section {
+                                    ForEach(section.items) { item in
+                                        recordingRow(item)
+                                            .listRowBackground(Color.clear)
+                                            .listRowSeparator(.hidden)
+                                            .listRowInsets(EdgeInsets(top: 6, leading: 18, bottom: 6, trailing: 18))
+                                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                                Button(role: .destructive) {
+                                                    deleteItem(item)
+                                                } label: {
+                                                    Label("删除", systemImage: "trash")
+                                                }
+                                            }
                                     }
+                                } header: {
+                                    Text(section.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(LiquidGlassPalette.secondaryText)
+                                        .textCase(nil)
+                                        .padding(.leading, 4)
+                                }
                             }
                         }
                         .listStyle(.plain)
@@ -252,6 +305,7 @@ struct RecordingsLibraryView: View {
             }
             .onDisappear {
                 audioPlayer.stop()
+                onDismiss?()
             }
             .sheet(item: $playingVideoItem) { item in
                 VideoPlayerSheet(item: item) {
@@ -285,6 +339,27 @@ struct RecordingsLibraryView: View {
                     deleteSelected()
                 }
                 Button("取消", role: .cancel) {}
+            }
+            .alert(
+                "重命名录制",
+                isPresented: Binding(
+                    get: { itemPendingRename != nil },
+                    set: { if !$0 { itemPendingRename = nil } }
+                )
+            ) {
+                TextField("新名称", text: $renameText)
+                Button("保存") {
+                    if let target = itemPendingRename {
+                        let ok = store.rename(target, to: renameText)
+                        showToast(ok ? "已重命名" : "重命名失败，名称可能已存在")
+                    }
+                    itemPendingRename = nil
+                }
+                Button("取消", role: .cancel) {
+                    itemPendingRename = nil
+                }
+            } message: {
+                Text("保留原文件扩展名（.mp4 / .m4a）")
             }
         }
         .preferredColorScheme(.dark)
@@ -421,6 +496,12 @@ struct RecordingsLibraryView: View {
                 } label: {
                     Label("保存到相册", systemImage: "photo.on.rectangle.angled")
                 }
+            }
+            Button {
+                renameText = item.url.deletingPathExtension().lastPathComponent
+                itemPendingRename = item
+            } label: {
+                Label("重命名", systemImage: "pencil")
             }
             ShareLink(item: item.url) {
                 Label("分享 / 导出", systemImage: "square.and.arrow.up")

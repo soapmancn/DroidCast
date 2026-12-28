@@ -13,6 +13,8 @@ struct SettingsSheet: View {
     @AppStorage("autoUnlockEnabled") private var autoUnlockEnabled = false
     @AppStorage("autoUnlockSwipeUp") private var autoUnlockSwipeUp = true
     @AppStorage("autoTurnOffScreen") private var autoTurnOffScreen = true
+    @AppStorage("autoRecordOnCall") private var autoRecordOnCall = false
+    @AppStorage("autoSyncClipboardToAndroid") private var autoSyncClipboardToAndroid = true
 
     @State private var pinInput = UnlockPINStore.loadPIN()
     @State private var savedBanner: String?
@@ -88,6 +90,10 @@ struct SettingsSheet: View {
 
                 LiquidGlassDivider().padding(.leading, 16)
                 toggleRow("输入前自动上滑亮屏", isOn: $autoUnlockSwipeUp)
+                LiquidGlassDivider().padding(.leading, 16)
+                toggleRow("通话 / 开麦时自动录音", isOn: $autoRecordOnCall)
+                LiquidGlassDivider().padding(.leading, 16)
+                toggleRow("切回时同步 iPhone 剪贴板到安卓", isOn: $autoSyncClipboardToAndroid)
 
                 if !pinInput.isEmpty {
                     LiquidGlassDivider().padding(.leading, 16)

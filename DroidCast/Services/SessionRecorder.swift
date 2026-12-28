@@ -107,6 +107,34 @@ final class RecordingsStore: ObservableObject {
         items.removeAll { ids.contains($0.id) }
     }
 
+    var totalFileSize: Int64 {
+        items.reduce(0) { $0 + $1.fileSize }
+    }
+
+    @discardableResult
+    func rename(_ item: RecordingItem, to newBaseName: String) -> Bool {
+        let cleaned = newBaseName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "\n", with: " ")
+        guard !cleaned.isEmpty else { return false }
+
+        let ext = item.url.pathExtension
+        let newFilename = ext.isEmpty ? cleaned : "\(cleaned).\(ext)"
+        let dstURL = item.url.deletingLastPathComponent().appendingPathComponent(newFilename)
+        guard dstURL != item.url else { return true }
+        guard !FileManager.default.fileExists(atPath: dstURL.path) else { return false }
+
+        do {
+            try FileManager.default.moveItem(at: item.url, to: dstURL)
+            reload()
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func saveVideoToPhotos(url: URL) async -> Bool {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
@@ -389,6 +417,9 @@ private final class RecorderCore {
     private var fallbackKeyframeFormat: CMVideoFormatDescription?
     private var fallbackTimer: DispatchSourceTimer?
     private var audioTimer: DispatchSourceTimer?
+    private var rotationRolloverTriggered = false
+
+    var onRotationDetected: ((Data, CMVideoFormatDescription, Bool) -> Void)?
 
     init() {
         var asbd = AudioStreamBasicDescription(
@@ -569,6 +600,13 @@ private final class RecorderCore {
             if let dims = self.activeDimensions {
                 let newDims = CMVideoFormatDescriptionGetDimensions(formatDescription)
                 if newDims.width != dims.width || newDims.height != dims.height {
+                    if !self.rotationRolloverTriggered {
+                        self.rotationRolloverTriggered = true
+                        let cb = self.onRotationDetected
+                        DispatchQueue.main.async {
+                            cb?(data, formatDescription, isKeyFrame)
+                        }
+                    }
                     return
                 }
             }
@@ -920,6 +958,7 @@ private final class RecorderCore {
         firstVideoHostPTS = nil
         hasWrittenFirstVideoFrame = false
         skipPFramesUntilNextKeyframe = false
+        rotationRolloverTriggered = false
         isStopping = false
     }
 }
@@ -948,6 +987,25 @@ final class SessionRecorder: ObservableObject {
     private var startDate: Date?
     private var uiTimer: Timer?
     private var toastTask: Task<Void, Never>?
+
+    init() {
+        core.onRotationDetected = { [weak self] data, newFormat, isKeyFrame in
+            Task { @MainActor [weak self] in
+                self?.handleRotationRollover(data: data, newFormat: newFormat, isKeyFrame: isKeyFrame)
+            }
+        }
+    }
+
+    private func handleRotationRollover(data: Data, newFormat: CMVideoFormatDescription, isKeyFrame: Bool) {
+        guard activeMode == .screen, !isStopping else { return }
+        stopRecording(customToast: "屏幕已旋转，已自动分段继续录屏") { [weak self] in
+            guard let self else { return }
+            self.startScreenRecording(
+                initialFormat: newFormat,
+                fallbackKeyframe: isKeyFrame ? data : nil
+            )
+        }
+    }
 
     func setVoiceBridgeActive(_ active: Bool) {
         voiceBridgeActive = active
@@ -978,7 +1036,7 @@ final class SessionRecorder: ObservableObject {
         startRecording(mode: .audio, initialFormat: nil, fallbackKeyframe: nil)
     }
 
-    func stopRecording(completion: (() -> Void)? = nil) {
+    func stopRecording(customToast: String? = nil, completion: (() -> Void)? = nil) {
         guard activeMode != nil, !isStopping else {
             completion?()
             return
@@ -1002,7 +1060,12 @@ final class SessionRecorder: ObservableObject {
                 case .success(let (url, mode)):
                     let loaded = await RecordingsStore.shared.reloadAsync()
                     self.lastSavedItem = loaded.first { $0.url == url }
-                    if mode == .screen {
+                    if let customToast {
+                        if mode == .screen {
+                            _ = await RecordingsStore.shared.saveVideoToPhotos(url: url)
+                        }
+                        self.showToast(customToast)
+                    } else if mode == .screen {
                         let savedToPhotos = await RecordingsStore.shared.saveVideoToPhotos(url: url)
                         self.showToast(savedToPhotos ? "录屏已保存到相册与录制记录" : "录屏已保存到录制记录")
                     } else {

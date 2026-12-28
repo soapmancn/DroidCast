@@ -389,6 +389,7 @@ final class VoiceBridgeClient: ObservableObject {
     @Published var isMicMuted = false
 
     var onVoiceAudioActiveChanged: ((Bool) -> Void)?
+    var onUsbMicActiveChanged: ((Bool) -> Void)?
 
     private let networkQueue = DispatchQueue(label: "com.droidcast.voicebridge.net", qos: .userInteractive)
     private let jitterBuffer = DownlinkJitterBuffer()
@@ -449,9 +450,18 @@ final class VoiceBridgeClient: ObservableObject {
         stopVoiceAudio()
         bridgeConnected = false
         usbMounted = false
+        let wasMicActive = usbMicActive
         usbMicActive = false
         usbSpkActive = false
         userSuppressedAudio = false
+        if wasMicActive {
+            onUsbMicActiveChanged?(false)
+        }
+    }
+
+    func restoreVoiceAudioSessionIfActive() {
+        guard isVoiceSessionActive else { return }
+        audioController.restoreVoiceAudioSession()
     }
 
     func setRecordingTaps(downlink: (([Float]) -> Void)?, mic: (([Int16]) -> Void)?) {
@@ -587,10 +597,14 @@ final class VoiceBridgeClient: ObservableObject {
         udpTransport.stop()
         bridgeConnected = false
         usbMounted = false
+        let wasMicActive = usbMicActive
         usbMicActive = false
         usbSpkActive = false
         userSuppressedAudio = false
         stopVoiceAudio()
+        if wasMicActive {
+            onUsbMicActiveChanged?(false)
+        }
 
         guard isRunning else { return }
         reconnectFailures += 1
@@ -660,9 +674,13 @@ final class VoiceBridgeClient: ObservableObject {
             if FrameType(rawValue: fType) == .status {
                 if let status = try? JSONDecoder().decode(StatusPayload.self, from: Data(payloadBytes)) {
                     usbMounted = status.usb != 0
+                    let prevMic = usbMicActive
                     usbMicActive = status.mic != 0
                     usbSpkActive = status.spk != 0
                     udpTransport.setMicStreamingEnabled(usbMicActive)
+                    if prevMic != usbMicActive {
+                        onUsbMicActiveChanged?(usbMicActive)
+                    }
 
                     if usbMounted {
                         if !userSuppressedAudio && !isVoiceSessionActive && !isStartingVoiceAudio {
@@ -977,6 +995,21 @@ private final class VoiceAudioEngineController {
     func stop() {
         queue.async { [weak self] in
             self?.stopLocked()
+        }
+    }
+
+    func restoreVoiceAudioSession() {
+        queue.async { [weak self] in
+            guard let self, self.isIntendedRunning else { return }
+            let session = AVAudioSession.sharedInstance()
+            try? session.overrideOutputAudioPort(.none)
+            try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
+            try? session.setPreferredSampleRate(48_000)
+            try? session.setPreferredIOBufferDuration(0.01)
+            try? session.setActive(true)
+            if let eng = self.engine, !eng.isRunning {
+                try? eng.start()
+            }
         }
     }
 

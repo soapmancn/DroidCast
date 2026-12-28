@@ -67,6 +67,9 @@ final class RemoteControlViewModel: ObservableObject {
     private var lastEnableAudio: Bool = true
     private let lastFrameTimestamp = AtomicTimestamp()
     private var isUnlockTaskRunning = false
+    private var isAutoCallRecording = false
+    private var autoCallStopTask: Task<Void, Never>?
+    private var lastSyncedIOSPasteboardChangeCount: Int = -1
 
     var hasSavedUnlockPIN: Bool {
         !UnlockPINStore.loadPIN().isEmpty
@@ -104,6 +107,10 @@ final class RemoteControlViewModel: ObservableObject {
         )
         recorder.onAudioSessionChanged = { [weak audio = audioPlayer] in
             audio?.restartIfNeeded()
+        }
+        voiceBridge.onUsbMicActiveChanged = { [weak self] active in
+            guard let self else { return }
+            self.handleUsbMicActivityChanged(active)
         }
     }
 
@@ -204,6 +211,7 @@ final class RemoteControlViewModel: ObservableObject {
                         }
                         self.state = .connected
                         self.handlePostConnectAutomation()
+                        self.syncIOSClipboardIfNeeded()
 
                     case .videoFrame(let frame):
                         self.lastFrameTimestamp.updateNow()
@@ -215,6 +223,7 @@ final class RemoteControlViewModel: ObservableObject {
                     case .clipboardUpdated(let text):
                         self.androidClipboard = text
                         UIPasteboard.general.string = text
+                        self.lastSyncedIOSPasteboardChangeCount = UIPasteboard.general.changeCount
 
                     case .disconnected(let err):
                         if let err {
@@ -285,6 +294,7 @@ final class RemoteControlViewModel: ObservableObject {
                 sendControl(.setScreenPowerMode(.normal))
             }
             autoUnlockIfNeeded(reTurnOffScreenAfterUnlock: true)
+            syncIOSClipboardIfNeeded()
             Task {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled else { return }
@@ -308,6 +318,9 @@ final class RemoteControlViewModel: ObservableObject {
     }
 
     func disconnect() {
+        autoCallStopTask?.cancel()
+        autoCallStopTask = nil
+        isAutoCallRecording = false
         stopRecordingIfNeeded()
         eventTask?.cancel()
         eventTask = nil
@@ -478,6 +491,9 @@ final class RemoteControlViewModel: ObservableObject {
     }
 
     func toggleScreenRecording() {
+        autoCallStopTask?.cancel()
+        autoCallStopTask = nil
+        isAutoCallRecording = false
         recorder.setVoiceBridgeActive(voiceBridge.isVoiceSessionActive)
         if recorder.activeMode == .screen {
             recorder.stopRecording()
@@ -500,6 +516,9 @@ final class RemoteControlViewModel: ObservableObject {
     }
 
     func toggleAudioRecording() {
+        autoCallStopTask?.cancel()
+        autoCallStopTask = nil
+        isAutoCallRecording = false
         recorder.setVoiceBridgeActive(voiceBridge.isVoiceSessionActive)
         if recorder.activeMode == .audio {
             recorder.stopRecording()
@@ -517,19 +536,51 @@ final class RemoteControlViewModel: ObservableObject {
         }
     }
 
+    private func handleUsbMicActivityChanged(_ active: Bool) {
+        if active {
+            autoCallStopTask?.cancel()
+            autoCallStopTask = nil
+            guard UserDefaults.standard.bool(forKey: "autoRecordOnCall"),
+                  recorder.activeMode == nil else { return }
+            isAutoCallRecording = true
+            recorder.setVoiceBridgeActive(voiceBridge.isVoiceSessionActive)
+            recorder.startAudioRecording()
+        } else if isAutoCallRecording {
+            autoCallStopTask?.cancel()
+            autoCallStopTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard let self, !Task.isCancelled, self.isAutoCallRecording else { return }
+                self.isAutoCallRecording = false
+                if self.recorder.activeMode == .audio {
+                    self.recorder.stopRecording()
+                }
+            }
+        }
+    }
+
+    func syncIOSClipboardIfNeeded() {
+        let enabled = UserDefaults.standard.object(forKey: "autoSyncClipboardToAndroid") as? Bool ?? true
+        guard enabled, state == .connected else { return }
+        let pb = UIPasteboard.general
+        guard pb.changeCount != lastSyncedIOSPasteboardChangeCount else { return }
+        lastSyncedIOSPasteboardChangeCount = pb.changeCount
+        guard pb.hasStrings, let text = pb.string, !text.isEmpty, text != androidClipboard else { return }
+        syncClipboardToAndroid(text, paste: false)
+    }
+
     func stopRecordingIfNeeded() {
         if recorder.activeMode != nil {
             recorder.stopRecording()
         }
     }
 
-    func sendTouch(action: AndroidMotionAction, x: Int32, y: Int32) {
+    func sendTouch(action: AndroidMotionAction, pointerId: UInt64 = ScrcpyControlMessage.pointerIdGenericFinger, x: Int32, y: Int32) {
         let w = UInt16(max(1, Int(videoSize.width)))
         let h = UInt16(max(1, Int(videoSize.height)))
         let pressure: Float = (action == .up) ? 0.0 : 1.0
         sendControl(.injectTouch(
             action: action,
-            pointerId: ScrcpyControlMessage.pointerIdGenericFinger,
+            pointerId: pointerId,
             x: x,
             y: y,
             width: w,
