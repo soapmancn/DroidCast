@@ -361,13 +361,11 @@ final class VoiceBridgeClient: ObservableObject {
     private var browser: NWBrowser?
     private var connection: NWConnection?
     private var reconnectTask: Task<Void, Never>?
-    private var usbAutoStopTask: Task<Void, Never>?
     private var isRunning = false
     private var resolvedEndpoint: (host: String, port: UInt16)?
     private var rxBuffer: [UInt8] = []
     private var reconnectFailures = 0
     private var userSuppressedAudio = false
-    private var manualPinActive = false
     private var isStartingVoiceAudio = false
 
     private enum FrameType: UInt8 {
@@ -404,8 +402,6 @@ final class VoiceBridgeClient: ObservableObject {
         isRunning = false
         reconnectTask?.cancel()
         reconnectTask = nil
-        usbAutoStopTask?.cancel()
-        usbAutoStopTask = nil
         browser?.cancel()
         browser = nil
         connection?.cancel()
@@ -418,7 +414,6 @@ final class VoiceBridgeClient: ObservableObject {
         usbMicActive = false
         usbSpkActive = false
         userSuppressedAudio = false
-        manualPinActive = false
     }
 
     func toggleMicMute() {
@@ -429,16 +424,10 @@ final class VoiceBridgeClient: ObservableObject {
 
     func toggleVoiceSession() {
         if isVoiceSessionActive {
-            manualPinActive = false
-            usbAutoStopTask?.cancel()
-            usbAutoStopTask = nil
-            userSuppressedAudio = usbMicActive
+            userSuppressedAudio = true
             stopVoiceAudio()
         } else {
             userSuppressedAudio = false
-            usbAutoStopTask?.cancel()
-            usbAutoStopTask = nil
-            manualPinActive = true
             startVoiceAudio()
         }
     }
@@ -552,13 +541,11 @@ final class VoiceBridgeClient: ObservableObject {
         connection = nil
         udpTransport.setTCPConnection(nil)
         udpTransport.stop()
-        usbAutoStopTask?.cancel()
-        usbAutoStopTask = nil
         bridgeConnected = false
         usbMounted = false
         usbMicActive = false
         usbSpkActive = false
-        manualPinActive = false
+        userSuppressedAudio = false
         stopVoiceAudio()
 
         guard isRunning else { return }
@@ -632,24 +619,13 @@ final class VoiceBridgeClient: ObservableObject {
                     usbMicActive = status.mic != 0
                     usbSpkActive = status.spk != 0
 
-                    if usbMicActive || status.audio > 0 {
-                        usbAutoStopTask?.cancel()
-                        usbAutoStopTask = nil
+                    if usbMounted {
                         if !userSuppressedAudio && !isVoiceSessionActive && !isStartingVoiceAudio {
                             startVoiceAudio()
                         }
                     } else {
                         userSuppressedAudio = false
-                        if isVoiceSessionActive && !manualPinActive && usbAutoStopTask == nil {
-                            usbAutoStopTask = Task { [weak self] in
-                                try? await Task.sleep(nanoseconds: 2_500_000_000)
-                                guard let self, !Task.isCancelled else { return }
-                                self.usbAutoStopTask = nil
-                                if !self.usbMicActive && !self.manualPinActive {
-                                    self.stopVoiceAudio()
-                                }
-                            }
-                        }
+                        stopVoiceAudio()
                     }
                 }
             }
@@ -725,15 +701,16 @@ private final class DownlinkJitterBuffer {
 
     private var outRate: Double = 48_000
     private var isPrimed = false
+    private var needsFadeIn = true
     private var emptyCallbacks = 0
     private var lastSample: Float = 0
     private var resamplePhase: Double = 0
     private var prevInSample: Float = 0
     private var hasPrevInSample = false
 
-    private var startThreshold: Int { Int(outRate * 0.06) }
-    private var reprimeThreshold: Int { Int(outRate * 0.04) }
-    private var maxCapacityFrames: Int { Int(outRate * 0.22) }
+    private var startThreshold: Int { Int(outRate * 0.08) }
+    private var reprimeThreshold: Int { Int(outRate * 0.05) }
+    private var maxCapacityFrames: Int { Int(outRate * 0.24) }
     private var trimTargetFrames: Int { Int(outRate * 0.09) }
 
     init(capacity: Int = 32_768) {
@@ -747,6 +724,7 @@ private final class DownlinkJitterBuffer {
         writeIdx = 0
         count = 0
         isPrimed = false
+        needsFadeIn = true
         emptyCallbacks = 0
         lastSample = 0
         resamplePhase = 0
@@ -762,7 +740,17 @@ private final class DownlinkJitterBuffer {
         os_unfair_lock_lock(&lock)
         let cap = ring.count
 
-        if abs(inputSampleRate - outRate) < 1.0 {
+        // Adaptive clock-drift compensation (±0.25%) so crystal skew never causes periodic pops
+        let drift: Double
+        if count > Int(outRate * 0.11) {
+            drift = 1.0025
+        } else if isPrimed && count < Int(outRate * 0.05) {
+            drift = 0.9975
+        } else {
+            drift = 1.0
+        }
+
+        if drift == 1.0 && abs(inputSampleRate - outRate) < 1.0 {
             for s in samples {
                 if count >= cap {
                     readIdx = (readIdx + 1) % cap
@@ -775,7 +763,7 @@ private final class DownlinkJitterBuffer {
             prevInSample = samples[sampleCount - 1]
             hasPrevInSample = true
         } else {
-            let step = inputSampleRate / outRate
+            let step = (inputSampleRate / outRate) * drift
 
             if !hasPrevInSample {
                 prevInSample = samples[0]
@@ -852,6 +840,14 @@ private final class DownlinkJitterBuffer {
                 dst[i] = s
                 readIdx = (readIdx + 1) % cap
             }
+            if needsFadeIn {
+                let fadeLen = min(64, frameCount)
+                for i in 0..<fadeLen {
+                    let t = Float(i + 1) / Float(fadeLen)
+                    dst[i] = lastSample * (1.0 - t) + dst[i] * t
+                }
+                needsFadeIn = false
+            }
             count -= frameCount
             lastSample = dst[frameCount - 1]
             emptyCallbacks = 0
@@ -873,6 +869,7 @@ private final class DownlinkJitterBuffer {
             // Soft underrun tolerance: only re-prime after >2 consecutive empty callbacks (~40ms)
             if emptyCallbacks > 2 {
                 isPrimed = false
+                needsFadeIn = true
                 emptyCallbacks = 0
             }
         }

@@ -75,6 +75,11 @@ struct RemoteScreenView: View {
                 viewModel.handleForegroundReturn()
             }
         }
+        .onChange(of: viewModel.hideControlsToken) { _ in
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showControls = false
+            }
+        }
         .sheet(isPresented: $showKeyboardSheet) {
             KeyboardClipboardSheet(viewModel: viewModel)
         }

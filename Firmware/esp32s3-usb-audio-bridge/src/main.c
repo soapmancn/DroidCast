@@ -7,7 +7,6 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/ringbuf.h"
 #include "freertos/semphr.h"
 
 #include "nvs.h"
@@ -43,10 +42,10 @@ static const char *TAG = "remote-voice-usb";
 #define CMD_QUERY_STATUS      0x03
 
 #define MAX_PAYLOAD_LEN       2048
-#define RINGBUF_SIZE          32768
+#define DOWNLINK_BUF_SIZE     32768
 #define UPLINK_BUF_SIZE       32768
-#define UPLINK_PREBUF_BYTES   3840   // 40ms @ 48kHz mono Int16
-#define MAX_UPLINK_QUEUE      19200  // 200ms @ 48kHz mono Int16
+#define UPLINK_PREBUF_BYTES   5760   // 60ms @ 48kHz mono Int16
+#define MAX_UPLINK_QUEUE      23040  // 240ms @ 48kHz mono Int16
 #define TRIM_UPLINK_TARGET    7680   // 80ms @ 48kHz mono Int16
 #define DOWNLINK_BATCH_BYTES  1920   // 20ms @ 48kHz mono Int16 (960 samples)
 
@@ -176,7 +175,13 @@ static size_t adpcm_decode_block(const uint8_t *in, size_t in_len, int16_t *out,
     return count;
 }
 
-static RingbufHandle_t s_downlink_rb = NULL;
+static uint8_t s_dl_buf[DOWNLINK_BUF_SIZE];
+static size_t s_dl_rd = 0;
+static size_t s_dl_wr = 0;
+static size_t s_dl_cnt = 0;
+static portMUX_TYPE s_dl_mux = portMUX_INITIALIZER_UNLOCKED;
+static TaskHandle_t s_udp_tx_task_handle = NULL;
+
 static uint8_t s_uplink_buf[UPLINK_BUF_SIZE];
 static size_t s_uplink_rd = 0;
 static size_t s_uplink_wr = 0;
@@ -238,13 +243,12 @@ static void flush_uplink_buf(void) {
     taskEXIT_CRITICAL(&s_uplink_mux);
 }
 
-static void flush_ringbuffer(RingbufHandle_t rb) {
-    if (!rb) return;
-    size_t len = 0;
-    void *item = NULL;
-    while ((item = xRingbufferReceiveUpTo(rb, &len, 0, 1024)) != NULL) {
-        vRingbufferReturnItem(rb, item);
-    }
+static void flush_downlink_buf(void) {
+    taskENTER_CRITICAL(&s_dl_mux);
+    s_dl_rd = 0;
+    s_dl_wr = 0;
+    s_dl_cnt = 0;
+    taskEXIT_CRITICAL(&s_dl_mux);
 }
 
 static int send_all(int sock, const uint8_t *data, size_t len) {
@@ -355,7 +359,7 @@ static esp_err_t uac_output_cb(uint8_t *buf, size_t len, void *arg) {
     s_last_spk_tick = xTaskGetTickCount();
     s_stat_dl_in++;
 
-    if (!buf || len < 4 || !s_downlink_rb || !s_has_udp_peer) {
+    if (!buf || len < 4 || !s_has_udp_peer) {
         return ESP_OK;
     }
 
@@ -364,6 +368,7 @@ static esp_err_t uac_output_cb(uint8_t *buf, size_t len, void *arg) {
     size_t frames = len / 4;
     static int16_t mono_buf[1024];
     size_t offset = 0;
+    size_t queued_now = 0;
 
     while (offset < frames) {
         size_t chunk = frames - offset;
@@ -374,15 +379,32 @@ static esp_err_t uac_output_cb(uint8_t *buf, size_t len, void *arg) {
             mono_buf[i] = (int16_t)((l + r) >> 1);
         }
         size_t bytes = chunk * 2;
-        if (xRingbufferSend(s_downlink_rb, mono_buf, bytes, 0) != pdTRUE) {
-            size_t dropped = 0;
-            void *old = xRingbufferReceiveUpTo(s_downlink_rb, &dropped, 0, bytes);
-            if (old) {
-                vRingbufferReturnItem(s_downlink_rb, old);
-            }
-            xRingbufferSend(s_downlink_rb, mono_buf, bytes, 0);
+        const uint8_t *src = (const uint8_t *)mono_buf;
+
+        taskENTER_CRITICAL(&s_dl_mux);
+        if (s_dl_cnt + bytes > DOWNLINK_BUF_SIZE) {
+            size_t drop = (s_dl_cnt + bytes) - DOWNLINK_BUF_SIZE;
+            if (drop & 1) drop++;
+            if (drop > s_dl_cnt) drop = s_dl_cnt;
+            s_dl_rd = (s_dl_rd + drop) % DOWNLINK_BUF_SIZE;
+            s_dl_cnt -= drop;
         }
+        size_t first = DOWNLINK_BUF_SIZE - s_dl_wr;
+        if (first > bytes) first = bytes;
+        memcpy(s_dl_buf + s_dl_wr, src, first);
+        if (bytes > first) {
+            memcpy(s_dl_buf, src + first, bytes - first);
+        }
+        s_dl_wr = (s_dl_wr + bytes) % DOWNLINK_BUF_SIZE;
+        s_dl_cnt += bytes;
+        queued_now = s_dl_cnt;
+        taskEXIT_CRITICAL(&s_dl_mux);
+
         offset += chunk;
+    }
+
+    if (queued_now >= DOWNLINK_BATCH_BYTES && s_udp_tx_task_handle != NULL) {
+        xTaskNotifyGive(s_udp_tx_task_handle);
     }
     return ESP_OK;
 }
@@ -417,19 +439,52 @@ static esp_err_t uac_input_cb(uint8_t *buf, size_t len, size_t *bytes_read, void
     if (!s_uplink_primed && s_uplink_cnt >= UPLINK_PREBUF_BYTES) {
         s_uplink_primed = true;
     }
-    if (s_uplink_primed && s_uplink_cnt >= len) {
-        size_t first = UPLINK_BUF_SIZE - s_uplink_rd;
-        if (first > len) first = len;
-        memcpy(buf, s_uplink_buf + s_uplink_rd, first);
-        if (len > first) {
-            memcpy(buf + first, s_uplink_buf, len - first);
+    if (s_uplink_primed) {
+        if (s_uplink_cnt > 11520 && s_uplink_cnt >= len + 2) {
+            // Smoothly drop 1 sample per 10ms (+0.2% speed) to absorb clock drift without overflow clicks
+            size_t first = UPLINK_BUF_SIZE - s_uplink_rd;
+            if (first > len) first = len;
+            memcpy(buf, s_uplink_buf + s_uplink_rd, first);
+            if (len > first) {
+                memcpy(buf + first, s_uplink_buf, len - first);
+            }
+            s_uplink_rd = (s_uplink_rd + len + 2) % UPLINK_BUF_SIZE;
+            s_uplink_cnt -= (len + 2);
+            s_stat_mic_out_ok++;
+            taskEXIT_CRITICAL(&s_uplink_mux);
+            if (bytes_read) *bytes_read = len;
+            return ESP_OK;
+        } else if (s_uplink_cnt < 3840 && len >= 4 && s_uplink_cnt >= len - 2) {
+            // Smoothly repeat 1 sample per 10ms (-0.2% speed) to prevent underrun clicks
+            size_t copy_len = len - 2;
+            size_t first = UPLINK_BUF_SIZE - s_uplink_rd;
+            if (first > copy_len) first = copy_len;
+            memcpy(buf, s_uplink_buf + s_uplink_rd, first);
+            if (copy_len > first) {
+                memcpy(buf + first, s_uplink_buf, copy_len - first);
+            }
+            buf[len - 2] = buf[len - 4];
+            buf[len - 1] = buf[len - 3];
+            s_uplink_rd = (s_uplink_rd + copy_len) % UPLINK_BUF_SIZE;
+            s_uplink_cnt -= copy_len;
+            s_stat_mic_out_ok++;
+            taskEXIT_CRITICAL(&s_uplink_mux);
+            if (bytes_read) *bytes_read = len;
+            return ESP_OK;
+        } else if (s_uplink_cnt >= len) {
+            size_t first = UPLINK_BUF_SIZE - s_uplink_rd;
+            if (first > len) first = len;
+            memcpy(buf, s_uplink_buf + s_uplink_rd, first);
+            if (len > first) {
+                memcpy(buf + first, s_uplink_buf, len - first);
+            }
+            s_uplink_rd = (s_uplink_rd + len) % UPLINK_BUF_SIZE;
+            s_uplink_cnt -= len;
+            s_stat_mic_out_ok++;
+            taskEXIT_CRITICAL(&s_uplink_mux);
+            if (bytes_read) *bytes_read = len;
+            return ESP_OK;
         }
-        s_uplink_rd = (s_uplink_rd + len) % UPLINK_BUF_SIZE;
-        s_uplink_cnt -= len;
-        s_stat_mic_out_ok++;
-        taskEXIT_CRITICAL(&s_uplink_mux);
-        if (bytes_read) *bytes_read = len;
-        return ESP_OK;
     }
     s_uplink_primed = false;
     s_stat_mic_out_empty++;
@@ -632,54 +687,61 @@ static void udp_tx_task(void *arg) {
     (void)arg;
     static uint8_t batch[DOWNLINK_BATCH_BYTES];
     static uint8_t udp_pkt[6 + 4 + 960];
-    size_t batch_len = 0;
 
     while (1) {
-        if (s_downlink_rb && s_has_udp_peer && s_udp_sock >= 0) {
-            size_t want = DOWNLINK_BATCH_BYTES - batch_len;
-            if (want > 0) {
-                size_t got = 0;
-                void *item = xRingbufferReceiveUpTo(s_downlink_rb, &got, pdMS_TO_TICKS(10), want);
-                if (item && got > 0) {
-                    memcpy(batch + batch_len, item, got);
-                    batch_len += got;
-                    vRingbufferReturnItem(s_downlink_rb, item);
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+
+        if (!s_has_udp_peer || s_udp_sock < 0) {
+            flush_downlink_buf();
+            continue;
+        }
+
+        while (1) {
+            bool got_batch = false;
+            taskENTER_CRITICAL(&s_dl_mux);
+            if (s_dl_cnt >= DOWNLINK_BATCH_BYTES) {
+                size_t first = DOWNLINK_BUF_SIZE - s_dl_rd;
+                if (first > DOWNLINK_BATCH_BYTES) first = DOWNLINK_BATCH_BYTES;
+                memcpy(batch, s_dl_buf + s_dl_rd, first);
+                if (DOWNLINK_BATCH_BYTES > first) {
+                    memcpy(batch + first, s_dl_buf, DOWNLINK_BATCH_BYTES - first);
                 }
+                s_dl_rd = (s_dl_rd + DOWNLINK_BATCH_BYTES) % DOWNLINK_BUF_SIZE;
+                s_dl_cnt -= DOWNLINK_BATCH_BYTES;
+                got_batch = true;
+            }
+            taskEXIT_CRITICAL(&s_dl_mux);
+
+            if (!got_batch) {
+                break;
             }
 
-            if (batch_len >= DOWNLINK_BATCH_BYTES) {
-                size_t sample_count = DOWNLINK_BATCH_BYTES / 2;
-                uint16_t seq = s_udp_tx_seq++;
-                udp_pkt[0] = FRAME_MAGIC_0;
-                udp_pkt[1] = FRAME_MAGIC_1;
-                udp_pkt[2] = FRAME_TYPE_DOWNLINK;
-                udp_pkt[3] = 0x02; // 48kHz mono ADPCM
-                udp_pkt[4] = (uint8_t)(seq & 0xFF);
-                udp_pkt[5] = (uint8_t)((seq >> 8) & 0xFF);
+            size_t sample_count = DOWNLINK_BATCH_BYTES / 2;
+            uint16_t seq = s_udp_tx_seq++;
+            udp_pkt[0] = FRAME_MAGIC_0;
+            udp_pkt[1] = FRAME_MAGIC_1;
+            udp_pkt[2] = FRAME_TYPE_DOWNLINK;
+            udp_pkt[3] = 0x02; // 48kHz mono ADPCM
+            udp_pkt[4] = (uint8_t)(seq & 0xFF);
+            udp_pkt[5] = (uint8_t)((seq >> 8) & 0xFF);
 
-                size_t enc_len = adpcm_encode_block((const int16_t *)batch, sample_count, udp_pkt + 6, &s_enc_state);
+            size_t enc_len = adpcm_encode_block((const int16_t *)batch, sample_count, udp_pkt + 6, &s_enc_state);
 
-                struct sockaddr_in peer;
-                int sock = -1;
-                bool can_send = false;
-                if (xSemaphoreTake(s_udp_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-                    if (s_has_udp_peer && s_udp_sock >= 0) {
-                        peer = s_udp_peer;
-                        sock = s_udp_sock;
-                        can_send = true;
-                    }
-                    xSemaphoreGive(s_udp_mutex);
+            struct sockaddr_in peer;
+            int sock = -1;
+            bool can_send = false;
+            if (xSemaphoreTake(s_udp_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                if (s_has_udp_peer && s_udp_sock >= 0) {
+                    peer = s_udp_peer;
+                    sock = s_udp_sock;
+                    can_send = true;
                 }
-                if (can_send) {
-                    sendto(sock, udp_pkt, 6 + enc_len, 0, (struct sockaddr *)&peer, sizeof(peer));
-                    s_stat_udp_tx++;
-                }
-                batch_len = 0;
+                xSemaphoreGive(s_udp_mutex);
             }
-        } else {
-            batch_len = 0;
-            flush_ringbuffer(s_downlink_rb);
-            vTaskDelay(pdMS_TO_TICKS(15));
+            if (can_send) {
+                sendto(sock, udp_pkt, 6 + enc_len, 0, (struct sockaddr *)&peer, sizeof(peer));
+                s_stat_udp_tx++;
+            }
         }
     }
 }
@@ -896,7 +958,6 @@ void app_main(void) {
         nvs_flash_init();
     }
 
-    s_downlink_rb = xRingbufferCreate(RINGBUF_SIZE, RINGBUF_TYPE_BYTEBUF);
     s_sock_mutex  = xSemaphoreCreateMutex();
     s_udp_mutex   = xSemaphoreCreateMutex();
 
@@ -914,8 +975,8 @@ void app_main(void) {
     ESP_ERROR_CHECK(uac_device_init(&uac_cfg));
     ESP_LOGI(TAG, "USB Audio UAC device initialized (48kHz stereo spk + mono mic)");
 
-    xTaskCreate(tcp_status_task, "tcp_stat", 3072, NULL, 6, NULL);
-    xTaskCreate(tcp_server_task, "tcp_srv", 6144, NULL, 12, NULL);
-    xTaskCreate(udp_tx_task, "udp_tx", 4096, NULL, 12, NULL);
-    xTaskCreate(udp_rx_task, "udp_rx", 4096, NULL, 12, NULL);
+    xTaskCreatePinnedToCore(tcp_status_task, "tcp_stat", 3072, NULL, 5, NULL, 0);
+    xTaskCreatePinnedToCore(tcp_server_task, "tcp_srv", 6144, NULL, 8, NULL, 0);
+    xTaskCreatePinnedToCore(udp_tx_task, "udp_tx", 4096, NULL, 8, &s_udp_tx_task_handle, 0);
+    xTaskCreatePinnedToCore(udp_rx_task, "udp_rx", 4096, NULL, 8, NULL, 0);
 }

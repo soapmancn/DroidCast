@@ -41,6 +41,7 @@ final class RemoteControlViewModel: ObservableObject {
     @Published private(set) var videoSize: CGSize = CGSize(width: 1080, height: 2400)
     @Published private(set) var currentFPS: Int = 0
     @Published private(set) var unlockStatusMessage: String?
+    @Published private(set) var hideControlsToken: Int = 0
     @Published var androidClipboard: String = ""
     @Published var isScreenOff = false
     @Published var isMuted = false
@@ -322,6 +323,7 @@ final class RemoteControlViewModel: ObservableObject {
         let h = Int(videoSize.height)
 
         Task {
+            var isUnlocked = false
             if unlockEnabled && !pin.isEmpty, let conn = connection {
                 let locked = await conn.isDeviceLocked()
                 if locked {
@@ -330,10 +332,19 @@ final class RemoteControlViewModel: ObservableObject {
                     self.unlockStatusMessage = "已发送解锁密码"
                     try? await Task.sleep(nanoseconds: 550_000_000)
                 }
+                isUnlocked = true
+            } else if let conn = connection {
+                let locked = await conn.isDeviceLocked()
+                if !locked {
+                    isUnlocked = true
+                }
             }
             if turnOffScreen {
                 self.isScreenOff = true
                 self.sendControl(.setScreenPowerMode(.off))
+            }
+            if isUnlocked {
+                self.hideControlsToken &+= 1
             }
             if self.unlockStatusMessage != nil {
                 try? await Task.sleep(nanoseconds: 1_400_000_000)
@@ -363,6 +374,7 @@ final class RemoteControlViewModel: ObservableObject {
                 self.isScreenOff = true
                 self.sendControl(.setScreenPowerMode(.off))
             }
+            self.hideControlsToken &+= 1
             try? await Task.sleep(nanoseconds: 1_400_000_000)
             if self.unlockStatusMessage == "已发送解锁密码" {
                 self.unlockStatusMessage = nil
@@ -385,6 +397,7 @@ final class RemoteControlViewModel: ObservableObject {
             self.unlockStatusMessage = "正在自动解锁…"
             try? await conn.unlockDevice(pin: pin, swipeUp: swipeUp, width: w, height: h)
             self.unlockStatusMessage = "已发送解锁密码"
+            self.hideControlsToken &+= 1
             try? await Task.sleep(nanoseconds: 1_800_000_000)
             if self.unlockStatusMessage == "已发送解锁密码" {
                 self.unlockStatusMessage = nil
