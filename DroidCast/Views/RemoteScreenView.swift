@@ -11,6 +11,7 @@ struct RemoteScreenView: View {
     @State private var showControls = true
     @State private var showKeyboardSheet = false
     @State private var showFileManager = false
+    @State private var showRecordingsSheet = false
     @State private var orbPosition: CGPoint?
 
     var body: some View {
@@ -53,13 +54,20 @@ struct RemoteScreenView: View {
             } else {
                 AssistiveOrbMenu(
                     orbPosition: $orbPosition,
-                    items: radialItems
+                    items: radialItems,
+                    isRecording: viewModel.recorder.activeMode != nil
                 ) {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showControls = true
                     }
                 }
             }
+
+            RecordingOverlayView(
+                recorder: viewModel.recorder,
+                showControls: showControls,
+                onOpenLibrary: { showRecordingsSheet = true }
+            )
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
@@ -88,6 +96,9 @@ struct RemoteScreenView: View {
                 FileManagerView(syncClient: syncClient)
             }
         }
+        .sheet(isPresented: $showRecordingsSheet) {
+            RecordingsLibraryView()
+        }
     }
 
     private var radialItems: [AssistiveOrbMenu.Item] {
@@ -106,6 +117,20 @@ struct RemoteScreenView: View {
             },
             .init(id: "screen", icon: viewModel.isScreenOff ? "sun.max" : "moon", label: viewModel.isScreenOff ? "亮屏" : "熄屏") {
                 viewModel.toggleScreenPower()
+            },
+            .init(
+                id: "recScreen",
+                icon: viewModel.recorder.activeMode == .screen ? "stop.circle.fill" : "record.circle",
+                label: viewModel.recorder.activeMode == .screen ? "停止录屏" : "录屏"
+            ) {
+                viewModel.toggleScreenRecording()
+            },
+            .init(
+                id: "recAudio",
+                icon: viewModel.recorder.activeMode == .audio ? "stop.circle.fill" : "waveform.circle",
+                label: viewModel.recorder.activeMode == .audio ? "停止录音" : "录音"
+            ) {
+                viewModel.toggleAudioRecording()
             }
         ]
         if viewModel.voiceBridge.bridgeConnected {
@@ -290,6 +315,12 @@ struct RemoteScreenView: View {
                 controlButton(icon: "folder", label: "文件") {
                     showFileManager = true
                 }
+                RecordingBarButtons(
+                    recorder: viewModel.recorder,
+                    onToggleScreen: { viewModel.toggleScreenRecording() },
+                    onToggleAudio: { viewModel.toggleAudioRecording() },
+                    onOpenLibrary: { showRecordingsSheet = true }
+                )
                 controlButton(icon: viewModel.isMuted ? "speaker.slash" : "speaker.wave.2", label: viewModel.isMuted ? "取消静音" : "静音") {
                     viewModel.toggleMute()
                 }
@@ -331,6 +362,147 @@ struct RemoteScreenView: View {
             .foregroundStyle(.white)
             .frame(minWidth: 42)
         }
+    }
+}
+
+private struct RecordingBarButtons: View {
+    @ObservedObject var recorder: SessionRecorder
+    let onToggleScreen: () -> Void
+    let onToggleAudio: () -> Void
+    let onOpenLibrary: () -> Void
+
+    var body: some View {
+        let isScreen = recorder.activeMode == .screen
+        let isAudio = recorder.activeMode == .audio
+
+        Group {
+            Button(action: onToggleScreen) {
+                VStack(spacing: 4) {
+                    Image(systemName: isScreen ? "stop.circle.fill" : "record.circle")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(isScreen ? LiquidGlassPalette.danger : .white)
+                    Text(isScreen ? "停录" : "录屏")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white)
+                }
+                .frame(minWidth: 42)
+            }
+
+            Button(action: onToggleAudio) {
+                VStack(spacing: 4) {
+                    Image(systemName: isAudio ? "stop.circle.fill" : "waveform.circle")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(isAudio ? LiquidGlassPalette.danger : .white)
+                    Text(isAudio ? "停录" : "录音")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white)
+                }
+                .frame(minWidth: 42)
+            }
+
+            Button(action: onOpenLibrary) {
+                VStack(spacing: 4) {
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(.white)
+                    Text("记录")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white)
+                }
+                .frame(minWidth: 42)
+            }
+        }
+    }
+}
+
+private struct RecordingOverlayView: View {
+    @ObservedObject var recorder: SessionRecorder
+    let showControls: Bool
+    let onOpenLibrary: () -> Void
+
+    @State private var pulse = false
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let mode = recorder.activeMode {
+                HStack(spacing: 8) {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        recorder.stopRecording()
+                    } label: {
+                        HStack(spacing: 7) {
+                            Circle()
+                                .fill(LiquidGlassPalette.danger)
+                                .frame(width: 8, height: 8)
+                                .opacity(pulse ? 0.35 : 1.0)
+                                .shadow(color: LiquidGlassPalette.danger.opacity(0.9), radius: 4)
+
+                            Text(mode == .screen ? "录屏" : "录音")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+
+                            Text(formatElapsed(recorder.elapsedSeconds))
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.white)
+
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .liquidGlassCapsule(prominent: true)
+                    }
+                    .buttonStyle(LiquidGlassPressStyle())
+
+                    Button {
+                        recorder.includeMicrophone.toggle()
+                    } label: {
+                        Image(systemName: recorder.includeMicrophone ? "mic.fill" : "mic.slash.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(recorder.includeMicrophone ? LiquidGlassPalette.emerald : LiquidGlassPalette.danger)
+                            .frame(width: 30, height: 30)
+                            .liquidGlassCircle()
+                    }
+                    .buttonStyle(LiquidGlassPressStyle())
+                    .accessibilityLabel(recorder.includeMicrophone ? "关闭录音麦克风" : "开启录音麦克风")
+                }
+                .padding(.top, showControls ? 54 : 14)
+                .onAppear {
+                    withAnimation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true)) {
+                        pulse = true
+                    }
+                }
+                .onDisappear {
+                    pulse = false
+                }
+            } else if let toast = recorder.statusToast {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(LiquidGlassPalette.emerald)
+                    Text(toast)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                    Button("查看") {
+                        onOpenLibrary()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(LiquidGlassPalette.accentCyan)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .liquidGlassCapsule(prominent: true)
+                .padding(.top, showControls ? 54 : 14)
+                .transition(.opacity)
+            }
+            Spacer()
+        }
+    }
+
+    private func formatElapsed(_ sec: TimeInterval) -> String {
+        let total = max(0, Int(sec))
+        return String(format: "%02d:%02d", total / 60, total % 60)
     }
 }
 
@@ -398,6 +570,7 @@ private struct AssistiveOrbMenu: View {
 
     @Binding var orbPosition: CGPoint?
     let items: [Item]
+    let isRecording: Bool
     let onTap: () -> Void
 
     @State private var isPressing = false
@@ -499,6 +672,14 @@ private struct AssistiveOrbMenu: View {
                         .fill(.white.opacity(isRadialOpen ? 0.95 : 0.58))
                         .frame(width: isRadialOpen ? 14 : 18, height: isRadialOpen ? 14 : 18)
                         .shadow(color: .white.opacity(isRadialOpen ? 0.65 : 0.25), radius: 4)
+
+                    if isRecording {
+                        Circle()
+                            .fill(LiquidGlassPalette.danger)
+                            .frame(width: 9, height: 9)
+                            .shadow(color: LiquidGlassPalette.danger.opacity(0.9), radius: 4)
+                            .offset(x: 15, y: -15)
+                    }
                 }
                 .scaleEffect(isPressing ? 0.9 : 1.0)
                 .opacity(isRadialOpen || isPressing ? 0.98 : 0.72)
@@ -601,7 +782,7 @@ private struct AssistiveOrbMenu: View {
         let count = items.count
         if !nearLeft && !nearRight && !nearTop && !nearBottom {
             // Full 360-degree ring
-            let radius: CGFloat = 84
+            let radius: CGFloat = count >= 9 ? 94 : 84
             return items.enumerated().map { idx, item in
                 let angle = -CGFloat.pi / 2 + (2 * CGFloat.pi * CGFloat(idx) / CGFloat(count))
                 let pt = CGPoint(x: center.x + cos(angle) * radius, y: center.y + sin(angle) * radius)

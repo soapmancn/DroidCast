@@ -12,6 +12,13 @@ final class PCMAudioPlayer {
     private var pendingBuffers = 0
     private var muted = false
     private var suspended = false
+    private var recordingAudioTap: (([Float]) -> Void)?
+
+    func setRecordingAudioTap(_ tap: (([Float]) -> Void)?) {
+        queue.async { [weak self] in
+            self?.recordingAudioTap = tap
+        }
+    }
 
     func start() {
         queue.async { [weak self] in
@@ -58,8 +65,23 @@ final class PCMAudioPlayer {
             }
 
             let frameCount = data.count / 4 // 2 channels * 2 bytes (Int16)
-            guard frameCount > 0,
-                  let buffer = AVAudioPCMBuffer(pcmFormat: self.format, frameCapacity: AVAudioFrameCount(frameCount)) else {
+            guard frameCount > 0 else { return }
+
+            if let tap = self.recordingAudioTap {
+                var mono = [Float](repeating: 0, count: frameCount)
+                let monoScale: Float = 0.5 / 32768.0
+                data.withUnsafeBytes { raw in
+                    let int16Ptr = raw.bindMemory(to: Int16.self)
+                    for i in 0..<frameCount {
+                        let l = Float(Int16(littleEndian: int16Ptr[i * 2]))
+                        let r = Float(Int16(littleEndian: int16Ptr[i * 2 + 1]))
+                        mono[i] = (l + r) * monoScale
+                    }
+                }
+                tap(mono)
+            }
+
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: self.format, frameCapacity: AVAudioFrameCount(frameCount)) else {
                 return
             }
             buffer.frameLength = AVAudioFrameCount(frameCount)

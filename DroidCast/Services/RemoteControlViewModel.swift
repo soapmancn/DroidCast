@@ -49,6 +49,7 @@ final class RemoteControlViewModel: ObservableObject {
 
     let playerView = H264PlayerUIView()
     let voiceBridge = VoiceBridgeClient()
+    let recorder = SessionRecorder()
 
     private var connection: ADBConnection?
     private var session: ScrcpySession?
@@ -79,12 +80,27 @@ final class RemoteControlViewModel: ObservableObject {
         }
         voiceBridge.onVoiceAudioActiveChanged = { [weak self] active in
             guard let self else { return }
+            self.recorder.setVoiceBridgeActive(active)
             self.audioPlayer.setSuspended(active)
             if !active && self.lastEnableAudio {
                 self.audioPlayer.setMuted(self.isMuted)
                 self.audioPlayer.start()
             }
         }
+        playerView.onVideoSampleForRecording = { [weak rec = recorder] data, fmt, isKey, pts in
+            rec?.pushVideoSample(data: data, formatDescription: fmt, isKeyFrame: isKey, pts: pts)
+        }
+        audioPlayer.setRecordingAudioTap { [weak rec = recorder] samples in
+            rec?.pushDownlinkFloatSamples(samples)
+        }
+        voiceBridge.setRecordingTaps(
+            downlink: { [weak rec = recorder] samples in
+                rec?.pushDownlinkFloatSamples(samples)
+            },
+            mic: { [weak rec = recorder] samples in
+                rec?.pushMicInt16Samples(samples)
+            }
+        )
     }
 
     func connect(
@@ -288,6 +304,7 @@ final class RemoteControlViewModel: ObservableObject {
     }
 
     func disconnect() {
+        stopRecordingIfNeeded()
         eventTask?.cancel()
         eventTask = nil
         controlContinuation?.finish()
@@ -408,6 +425,38 @@ final class RemoteControlViewModel: ObservableObject {
     func toggleMute() {
         isMuted.toggle()
         audioPlayer.setMuted(isMuted)
+    }
+
+    func toggleScreenRecording() {
+        if recorder.activeMode == .screen {
+            recorder.stopRecording()
+            return
+        }
+        if recorder.activeMode != nil {
+            recorder.stopRecording()
+        }
+        playerView.fetchLatestKeyframe { [weak self] keyData, fmt in
+            Task { @MainActor [weak self] in
+                self?.recorder.startScreenRecording(initialFormat: fmt, fallbackKeyframe: keyData)
+            }
+        }
+    }
+
+    func toggleAudioRecording() {
+        if recorder.activeMode == .audio {
+            recorder.stopRecording()
+            return
+        }
+        if recorder.activeMode != nil {
+            recorder.stopRecording()
+        }
+        recorder.startAudioRecording()
+    }
+
+    func stopRecordingIfNeeded() {
+        if recorder.activeMode != nil {
+            recorder.stopRecording()
+        }
     }
 
     func sendTouch(action: AndroidMotionAction, x: Int32, y: Int32) {

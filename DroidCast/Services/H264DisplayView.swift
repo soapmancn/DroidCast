@@ -17,6 +17,7 @@ final class H264PlayerUIView: UIView, @unchecked Sendable {
     var onTouch: ((AndroidMotionAction, Int32, Int32) -> Void)?
     var onVideoSizeChanged: ((CGSize) -> Void)?
     var onFPSUpdated: ((Int) -> Void)?
+    var onVideoSampleForRecording: ((Data, CMVideoFormatDescription, Bool, CMTime) -> Void)?
 
     private let decodeQueue = DispatchQueue(label: "com.droidcast.h264.decode", qos: .userInteractive)
     private let hostClock = CMClockGetHostTimeClock()
@@ -24,6 +25,8 @@ final class H264PlayerUIView: UIView, @unchecked Sendable {
     private var lastVPS: Data?
     private var lastSPS: Data?
     private var lastPPS: Data?
+    private var lastKeyFrameData: Data?
+    private var lastKeyFrameFormat: CMVideoFormatDescription?
     private var needsKeyframe = false
     private var displayLink: CADisplayLink?
 
@@ -109,8 +112,16 @@ final class H264PlayerUIView: UIView, @unchecked Sendable {
             self.lastVPS = nil
             self.lastSPS = nil
             self.lastPPS = nil
+            self.lastKeyFrameData = nil
+            self.lastKeyFrameFormat = nil
             self.needsKeyframe = false
             self.frameCountWindow = 0
+        }
+    }
+
+    func fetchLatestKeyframe(_ completion: @escaping (Data?, CMVideoFormatDescription?) -> Void) {
+        decodeQueue.async { [weak self] in
+            completion(self?.lastKeyFrameData, self?.lastKeyFrameFormat ?? self?.formatDescription)
         }
     }
 
@@ -147,6 +158,13 @@ final class H264PlayerUIView: UIView, @unchecked Sendable {
 
         guard let formatDescription, !sampleData.isEmpty else { return }
 
+        let nowPTS = CMClockGetTime(hostClock)
+        if frame.isKeyFrame {
+            lastKeyFrameData = sampleData
+            lastKeyFrameFormat = formatDescription
+        }
+        onVideoSampleForRecording?(sampleData, formatDescription, frame.isKeyFrame, nowPTS)
+
         var blockBuffer: CMBlockBuffer?
         let length = sampleData.count
         let status = sampleData.withUnsafeBytes { rawPtr -> OSStatus in
@@ -182,7 +200,7 @@ final class H264PlayerUIView: UIView, @unchecked Sendable {
         var sampleSize = length
         var timingInfo = CMSampleTimingInfo(
             duration: .invalid,
-            presentationTimeStamp: CMClockGetTime(hostClock),
+            presentationTimeStamp: nowPTS,
             decodeTimeStamp: .invalid
         )
 

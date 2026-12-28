@@ -9,6 +9,7 @@ struct DeviceListView: View {
     @State private var showManualSheet = false
     @State private var showPairingSheet = false
     @State private var showSettingsSheet = false
+    @State private var showRecordingsSheet = false
     @State private var manualHost = ""
     @State private var manualPort = "5555"
     @State private var manualName = ""
@@ -107,6 +108,9 @@ struct DeviceListView: View {
         .sheet(isPresented: $showSettingsSheet) {
             SettingsSheet()
         }
+        .sheet(isPresented: $showRecordingsSheet) {
+            RecordingsLibraryView()
+        }
         .fullScreenCover(item: $selectedDevice) { device in
             RemoteScreenView(
                 device: device,
@@ -159,6 +163,16 @@ struct DeviceListView: View {
                         .frame(width: 24, height: 24)
                 }
                 .accessibilityLabel("手动添加设备")
+
+                Button {
+                    showRecordingsSheet = true
+                } label: {
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(LiquidGlassPalette.primaryText)
+                        .frame(width: 24, height: 24)
+                }
+                .accessibilityLabel("录制记录")
 
                 Button {
                     showSettingsSheet = true

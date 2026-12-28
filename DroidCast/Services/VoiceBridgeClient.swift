@@ -142,6 +142,13 @@ private final class VoiceUDPTransport {
     private let queue: DispatchQueue
     private let jitterBuffer: DownlinkJitterBuffer
     private let adpcm = IMAADPCMCodec()
+    private var onDecodedDownlink: (([Float]) -> Void)?
+
+    func setRecordingDownlinkTap(_ tap: (([Float]) -> Void)?) {
+        queue.async { [weak self] in
+            self?.onDecodedDownlink = tap
+        }
+    }
 
     private var connection: NWConnection?
     private var tcpConnection: NWConnection?
@@ -363,6 +370,7 @@ private final class VoiceUDPTransport {
             }
             if !floatSamples.isEmpty {
                 jitterBuffer.pushFloatSamples(floatSamples, inputSampleRate: 48_000)
+                onDecodedDownlink?(floatSamples)
             }
         }
     }
@@ -444,6 +452,11 @@ final class VoiceBridgeClient: ObservableObject {
         usbMicActive = false
         usbSpkActive = false
         userSuppressedAudio = false
+    }
+
+    func setRecordingTaps(downlink: (([Float]) -> Void)?, mic: (([Int16]) -> Void)?) {
+        udpTransport.setRecordingDownlinkTap(downlink)
+        audioController.setRecordingMicTap(mic)
     }
 
     func toggleMicMute() {
@@ -910,6 +923,13 @@ private final class DownlinkJitterBuffer {
 /// using a continuous AVAudioSourceNode jitter buffer and 20ms @ 48kHz uplink sample batching.
 private final class VoiceAudioEngineController {
     var onCapturedSamples: (([Int16]) -> Void)?
+    private var onCapturedSamplesForRecording: (([Int16]) -> Void)?
+
+    func setRecordingMicTap(_ tap: (([Int16]) -> Void)?) {
+        queue.async { [weak self] in
+            self?.onCapturedSamplesForRecording = tap
+        }
+    }
 
     private static let targetSampleRate: Double = 48_000
     private static let uplinkChunkSamples = 480 // 10ms @ 48kHz (960 bytes lossless PCM)
@@ -1198,6 +1218,7 @@ private final class VoiceAudioEngineController {
                 let slice = Array(self.uplinkStaging[0..<chunkSamples])
                 self.uplinkStaging.removeFirst(chunkSamples)
                 self.onCapturedSamples?(slice)
+                self.onCapturedSamplesForRecording?(slice)
             }
         }
     }
