@@ -988,7 +988,7 @@ private final class VoiceAudioEngineController {
     }
 
     private func startLocked() -> Bool {
-        stopLocked()
+        stopLocked(resetAudioSession: false)
         self.isIntendedRunning = true
         self.lastMicCallbackTime = CFAbsoluteTimeGetCurrent()
 
@@ -1086,7 +1086,8 @@ private final class VoiceAudioEngineController {
         watchdogTimer = timer
     }
 
-    private func stopLocked() {
+    private func stopLocked(resetAudioSession: Bool = true) {
+        let wasRunning = engine != nil
         isIntendedRunning = false
         watchdogTimer?.cancel()
         watchdogTimer = nil
@@ -1100,6 +1101,13 @@ private final class VoiceAudioEngineController {
         engine = nil
         sourceNode = nil
         resetUplinkResamplerLocked()
+
+        if resetAudioSession && wasRunning {
+            let session = AVAudioSession.sharedInstance()
+            try? session.overrideOutputAudioPort(.none)
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? session.setActive(true)
+        }
     }
 
     private func handleMicBuffer(_ buffer: AVAudioPCMBuffer) {

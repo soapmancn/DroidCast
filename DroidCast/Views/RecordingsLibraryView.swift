@@ -8,6 +8,37 @@ private enum LibraryFilter: String, CaseIterable {
     case audio = "录音"
 }
 
+private func configureSpeakerPlaybackSession() {
+    let session = AVAudioSession.sharedInstance()
+    let externalOutputs: Set<AVAudioSession.Port> = [
+        .bluetoothA2DP,
+        .bluetoothHFP,
+        .bluetoothLE,
+        .headphones,
+        .usbAudio,
+        .airPlay
+    ]
+    let hasExternalOutput = session.currentRoute.outputs.contains { externalOutputs.contains($0.portType) }
+
+    do {
+        if session.category == .playAndRecord {
+            try session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers]
+            )
+            try session.setActive(true)
+            try session.overrideOutputAudioPort(hasExternalOutput ? .none : .speaker)
+        } else {
+            try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try session.setActive(true)
+            try session.overrideOutputAudioPort(.none)
+        }
+    } catch {
+        try? session.overrideOutputAudioPort(hasExternalOutput ? .none : .speaker)
+    }
+}
+
 @MainActor
 private final class AudioPlaybackController: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var currentItem: RecordingItem?
@@ -25,6 +56,7 @@ private final class AudioPlaybackController: NSObject, ObservableObject, AVAudio
                 isPlaying = false
                 timer?.invalidate()
             } else {
+                configureSpeakerPlaybackSession()
                 player.play()
                 isPlaying = true
                 startTimer()
@@ -34,11 +66,7 @@ private final class AudioPlaybackController: NSObject, ObservableObject, AVAudio
 
         stop()
         do {
-            let session = AVAudioSession.sharedInstance()
-            if session.category != .playAndRecord {
-                try session.setCategory(.playback, mode: .default)
-            }
-            try session.setActive(true)
+            configureSpeakerPlaybackSession()
 
             let p = try AVAudioPlayer(contentsOf: item.url)
             p.delegate = self
@@ -646,6 +674,7 @@ private struct VideoPlayerSheet: View {
                 Button("取消", role: .cancel) {}
             }
             .onAppear {
+                configureSpeakerPlaybackSession()
                 let p = AVPlayer(url: item.url)
                 player = p
                 p.play()
