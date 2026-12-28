@@ -215,29 +215,31 @@ private final class VoiceUDPTransport {
     func sendUplinkSamples(_ samples: [Int16]) {
         queue.async { [weak self] in
             guard let self, self.isVoiceActive, !self.micMuted, let tcp = self.tcpConnection else { return }
-            let encoded = self.adpcm.encode(pcm16LE: samples)
-            guard !encoded.isEmpty, encoded.count <= 2048 else { return }
+            let byteCount = samples.count * 2
+            guard byteCount > 0, byteCount <= 2048 else { return }
 
             let fType: UInt8 = Self.typeUplink
-            let fFlags: UInt8 = 0x02 | 0x04 // bit1=ADPCM, bit2=48kHz
-            let lenLo = UInt8(encoded.count & 0xFF)
-            let lenHi = UInt8((encoded.count >> 8) & 0xFF)
+            let fFlags: UInt8 = 0x04 // bit2=48kHz, raw lossless Int16 LE PCM
+            let lenLo = UInt8(byteCount & 0xFF)
+            let lenHi = UInt8((byteCount >> 8) & 0xFF)
 
-            var csum: UInt8 = fType ^ fFlags ^ lenLo ^ lenHi
-            encoded.withUnsafeBytes { raw in
-                for b in raw {
-                    csum ^= b
-                }
-            }
-
-            var frame = Data(capacity: 7 + encoded.count)
+            var frame = Data(capacity: 7 + byteCount)
             frame.append(0xAA)
             frame.append(0x55)
             frame.append(fType)
             frame.append(fFlags)
             frame.append(lenLo)
             frame.append(lenHi)
-            frame.append(encoded)
+
+            var csum: UInt8 = fType ^ fFlags ^ lenLo ^ lenHi
+            for s in samples {
+                let u = UInt16(bitPattern: s.littleEndian)
+                let lo = UInt8(u & 0xFF)
+                let hi = UInt8((u >> 8) & 0xFF)
+                frame.append(lo)
+                frame.append(hi)
+                csum ^= lo ^ hi
+            }
             frame.append(csum)
 
             tcp.send(content: frame, completion: .contentProcessed { _ in })
@@ -317,6 +319,7 @@ private final class VoiceUDPTransport {
             let type = raw[2]
             guard type == Self.typeDownlink else { return }
 
+            let flags = raw[3]
             let seq = UInt16(raw[4]) | (UInt16(raw[5]) << 8)
             if hasRxSeq {
                 let delta = Int16(bitPattern: seq &- lastRxSeq)
@@ -331,7 +334,22 @@ private final class VoiceUDPTransport {
             guard isVoiceActive else { return }
 
             let payloadSlice = UnsafeRawBufferPointer(rebasing: raw[6...])
-            let floatSamples = IMAADPCMCodec.decode(block: payloadSlice)
+            let floatSamples: [Float]
+            if (flags & 0x08) != 0 {
+                // Lossless raw 48kHz Int16 LE PCM
+                let count = payloadSlice.count / 2
+                let scale: Float = 1.0 / 32768.0
+                var decoded = [Float](repeating: 0, count: count)
+                for i in 0..<count {
+                    let lo = UInt16(payloadSlice[i * 2])
+                    let hi = UInt16(payloadSlice[i * 2 + 1])
+                    let s = Int16(bitPattern: lo | (hi << 8))
+                    decoded[i] = Float(s) * scale
+                }
+                floatSamples = decoded
+            } else {
+                floatSamples = IMAADPCMCodec.decode(block: payloadSlice)
+            }
             if !floatSamples.isEmpty {
                 jitterBuffer.pushFloatSamples(floatSamples, inputSampleRate: 48_000)
             }
@@ -702,6 +720,7 @@ private final class DownlinkJitterBuffer {
     private var outRate: Double = 48_000
     private var isPrimed = false
     private var needsFadeIn = true
+    private var driftState: Int = 0
     private var emptyCallbacks = 0
     private var lastSample: Float = 0
     private var resamplePhase: Double = 0
@@ -725,6 +744,7 @@ private final class DownlinkJitterBuffer {
         count = 0
         isPrimed = false
         needsFadeIn = true
+        driftState = 0
         emptyCallbacks = 0
         lastSample = 0
         resamplePhase = 0
@@ -740,15 +760,19 @@ private final class DownlinkJitterBuffer {
         os_unfair_lock_lock(&lock)
         let cap = ring.count
 
-        // Adaptive clock-drift compensation (±0.25%) so crystal skew never causes periodic pops
-        let drift: Double
-        if count > Int(outRate * 0.11) {
-            drift = 1.0025
-        } else if isPrimed && count < Int(outRate * 0.05) {
-            drift = 0.9975
-        } else {
-            drift = 1.0
+        // Hysteresis clock-drift compensation (±0.1%) so crystal skew never chatters or pops
+        if driftState == 0 {
+            if count > Int(outRate * 0.13) {
+                driftState = 1
+            } else if isPrimed && count < Int(outRate * 0.04) {
+                driftState = -1
+            }
+        } else if driftState == 1 && count <= Int(outRate * 0.08) {
+            driftState = 0
+        } else if driftState == -1 && count >= Int(outRate * 0.08) {
+            driftState = 0
         }
+        let drift: Double = driftState == 1 ? 1.001 : (driftState == -1 ? 0.999 : 1.0)
 
         if drift == 1.0 && abs(inputSampleRate - outRate) < 1.0 {
             for s in samples {
@@ -760,6 +784,7 @@ private final class DownlinkJitterBuffer {
                 writeIdx = (writeIdx + 1) % cap
                 count += 1
             }
+            resamplePhase = 0
             prevInSample = samples[sampleCount - 1]
             hasPrevInSample = true
         } else {
@@ -775,18 +800,8 @@ private final class DownlinkJitterBuffer {
             while pos < totalIn {
                 let idx = Int(floor(pos))
                 let frac = Float(pos - Double(idx))
-                let s0: Float
-                let s1: Float
-                if idx <= 0 {
-                    s0 = prevInSample
-                    s1 = samples[0]
-                } else if idx < sampleCount {
-                    s0 = samples[idx - 1]
-                    s1 = samples[idx]
-                } else {
-                    s0 = samples[sampleCount - 1]
-                    s1 = samples[sampleCount - 1]
-                }
+                let s0 = (idx < 0) ? prevInSample : ((idx < sampleCount) ? samples[idx] : samples[sampleCount - 1])
+                let s1 = (idx + 1 < 0) ? prevInSample : ((idx + 1 < sampleCount) ? samples[idx + 1] : samples[sampleCount - 1])
                 let outVal = s0 + (s1 - s0) * frac
 
                 if count >= cap {
@@ -883,7 +898,7 @@ private final class VoiceAudioEngineController {
     var onCapturedSamples: (([Int16]) -> Void)?
 
     private static let targetSampleRate: Double = 48_000
-    private static let uplinkChunkSamples = 960 // 20ms @ 48kHz
+    private static let uplinkChunkSamples = 480 // 10ms @ 48kHz (960 bytes lossless PCM)
 
     private let queue = DispatchQueue(label: "com.droidcast.voice.audio", qos: .userInteractive)
     private let jitterBuffer: DownlinkJitterBuffer
@@ -946,7 +961,8 @@ private final class VoiceAudioEngineController {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
-            try session.setPreferredIOBufferDuration(0.02)
+            try? session.setPreferredSampleRate(48_000)
+            try session.setPreferredIOBufferDuration(0.01)
             try session.setActive(true)
 
             let eng = AVAudioEngine()

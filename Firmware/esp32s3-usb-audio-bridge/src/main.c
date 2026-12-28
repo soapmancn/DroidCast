@@ -47,7 +47,7 @@ static const char *TAG = "remote-voice-usb";
 #define UPLINK_PREBUF_BYTES   5760   // 60ms @ 48kHz mono Int16
 #define MAX_UPLINK_QUEUE      23040  // 240ms @ 48kHz mono Int16
 #define TRIM_UPLINK_TARGET    7680   // 80ms @ 48kHz mono Int16
-#define DOWNLINK_BATCH_BYTES  1920   // 20ms @ 48kHz mono Int16 (960 samples)
+#define DOWNLINK_BATCH_BYTES  960    // 10ms @ 48kHz mono Int16 (480 samples)
 
 // Standard IMA/DVI-ADPCM tables (shared identically with iOS VoiceBridgeClient.swift)
 static const int8_t k_adpcm_index_table[16] = {
@@ -686,10 +686,10 @@ static void udp_rx_task(void *arg) {
 static void udp_tx_task(void *arg) {
     (void)arg;
     static uint8_t batch[DOWNLINK_BATCH_BYTES];
-    static uint8_t udp_pkt[6 + 4 + 960];
+    static uint8_t udp_pkt[6 + DOWNLINK_BATCH_BYTES];
 
     while (1) {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(15));
 
         if (!s_has_udp_peer || s_udp_sock < 0) {
             flush_downlink_buf();
@@ -716,16 +716,14 @@ static void udp_tx_task(void *arg) {
                 break;
             }
 
-            size_t sample_count = DOWNLINK_BATCH_BYTES / 2;
             uint16_t seq = s_udp_tx_seq++;
             udp_pkt[0] = FRAME_MAGIC_0;
             udp_pkt[1] = FRAME_MAGIC_1;
             udp_pkt[2] = FRAME_TYPE_DOWNLINK;
-            udp_pkt[3] = 0x02; // 48kHz mono ADPCM
+            udp_pkt[3] = 0x08; // raw 48kHz mono Int16 LE PCM
             udp_pkt[4] = (uint8_t)(seq & 0xFF);
             udp_pkt[5] = (uint8_t)((seq >> 8) & 0xFF);
-
-            size_t enc_len = adpcm_encode_block((const int16_t *)batch, sample_count, udp_pkt + 6, &s_enc_state);
+            memcpy(udp_pkt + 6, batch, DOWNLINK_BATCH_BYTES);
 
             struct sockaddr_in peer;
             int sock = -1;
@@ -739,7 +737,7 @@ static void udp_tx_task(void *arg) {
                 xSemaphoreGive(s_udp_mutex);
             }
             if (can_send) {
-                sendto(sock, udp_pkt, 6 + enc_len, 0, (struct sockaddr *)&peer, sizeof(peer));
+                sendto(sock, udp_pkt, 6 + DOWNLINK_BATCH_BYTES, 0, (struct sockaddr *)&peer, sizeof(peer));
                 s_stat_udp_tx++;
             }
         }
@@ -840,7 +838,7 @@ static void tcp_server_task(void *arg) {
     }
     ESP_LOGI(TAG, "TCP server listening on port %d", TCP_PORT);
 
-    static uint8_t f_payload[MAX_PAYLOAD_LEN];
+    __attribute__((aligned(4))) static uint8_t f_payload[MAX_PAYLOAD_LEN];
     static int16_t tcp_decoded_pcm[1024];
     uint8_t rx_buf[512];
 
