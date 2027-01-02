@@ -296,6 +296,12 @@ private final class VoiceUDPTransport {
         hasRxSeq = false
     }
 
+    func sendHelloNow() {
+        queue.async { [weak self] in
+            self?.sendHelloLocked()
+        }
+    }
+
     private func sendHelloLocked() {
         guard active, let conn = connection else { return }
         let seq = txSeq
@@ -463,6 +469,19 @@ final class VoiceBridgeClient: ObservableObject {
     func restoreVoiceAudioSessionIfActive() {
         guard isVoiceSessionActive else { return }
         audioController.restoreVoiceAudioSession()
+    }
+
+    func handleForegroundReturn() {
+        guard isRunning else { return }
+        if isVoiceSessionActive || isStartingVoiceAudio {
+            audioController.rebuildForForeground()
+        }
+        udpTransport.sendHelloNow()
+        if connection != nil {
+            sendCommand(0x03)
+        } else {
+            startBrowsing()
+        }
     }
 
     func setRecordingTaps(downlink: (([Float]) -> Void)?, mic: (([Int16]) -> Void)?) {
@@ -1004,13 +1023,32 @@ private final class VoiceAudioEngineController {
         queue.async { [weak self] in
             guard let self, self.isIntendedRunning else { return }
             let session = AVAudioSession.sharedInstance()
+            if session.mode != .voiceChat || self.engine?.isRunning != true {
+                self.stopLocked(resetAudioSession: false)
+                self.isIntendedRunning = true
+                try? session.setActive(false)
+                _ = self.startLocked()
+                return
+            }
             try? session.overrideOutputAudioPort(.none)
             try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
             try? session.setPreferredSampleRate(48_000)
             try? session.setPreferredIOBufferDuration(0.01)
             try? session.setActive(true)
-            if let eng = self.engine, !eng.isRunning {
-                try? eng.start()
+        }
+    }
+
+    func rebuildForForeground() {
+        queue.async { [weak self] in
+            guard let self, self.isIntendedRunning else { return }
+            self.stopLocked(resetAudioSession: false)
+            self.isIntendedRunning = true
+            try? AVAudioSession.sharedInstance().setActive(false)
+            if !self.startLocked() {
+                self.queue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self, self.isIntendedRunning else { return }
+                    _ = self.startLocked()
+                }
             }
         }
     }
@@ -1104,7 +1142,16 @@ private final class VoiceAudioEngineController {
                 _ = self.startLocked()
             }
         }
-        observers = [cfgObs, intObs]
+        let resetObs = nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.queue.async {
+                guard let self, self.isIntendedRunning else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                guard (now - self.lastAutoRestartTime) > 1.0 else { return }
+                self.lastAutoRestartTime = now
+                _ = self.startLocked()
+            }
+        }
+        observers = [cfgObs, intObs, resetObs]
 
         watchdogTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
