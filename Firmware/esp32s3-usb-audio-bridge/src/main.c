@@ -135,9 +135,11 @@ static volatile bool s_has_udp_rx_seq = false;
 static volatile uint32_t s_stat_dl_in = 0;
 static volatile uint32_t s_stat_udp_tx = 0;
 static volatile uint32_t s_stat_ul_rx = 0;
+static volatile uint32_t s_stat_ul_drop = 0;
 static volatile uint32_t s_stat_mic_out_ok = 0;
 static volatile uint32_t s_stat_mic_out_empty = 0;
 static volatile int32_t  s_stat_ul_peak = 0;
+static volatile int32_t  s_stat_ul_peak_recent = 0;
 static volatile int32_t  s_stat_ul_peak_max = 0;
 static volatile int      s_tone_frames_left = 0;
 static uint32_t          s_tone_phase = 0;
@@ -691,19 +693,23 @@ static void ota_reboot_task(void *arg) {
 
 static esp_err_t ota_status_get_handler(httpd_req_t *req) {
     const esp_partition_t *running = esp_ota_get_running_partition();
-    char json[384];
+    int mic_muted = (s_uac_mic_mute[0] || s_uac_mic_mute[1]) ? 1 : 0;
+    char json[448];
     int n = snprintf(
         json, sizeof(json),
-        "{\"mode\":\"usb\",\"part\":\"%s\",\"heap\":%lu,\"usb\":%d,\"spk\":%d,\"mic\":%d,\"dl\":%lu,\"tx\":%lu,\"ul\":%lu,\"pk\":%ld,\"mo\":%lu,\"me\":%lu}",
+        "{\"mode\":\"usb\",\"part\":\"%s\",\"heap\":%lu,\"usb\":%d,\"spk\":%d,\"mic\":%d,\"mm\":%d,\"dl\":%lu,\"tx\":%lu,\"ul\":%lu,\"ul_drop\":%lu,\"pk\":%ld,\"pk_now\":%ld,\"mo\":%lu,\"me\":%lu}",
         running ? running->label : "unknown",
         (unsigned long)esp_get_free_heap_size(),
         s_usb_mounted ? 1 : 0,
         s_spk_active ? 1 : 0,
         s_mic_active ? 1 : 0,
+        mic_muted,
         (unsigned long)s_stat_dl_in,
         (unsigned long)s_stat_udp_tx,
         (unsigned long)s_stat_ul_rx,
+        (unsigned long)s_stat_ul_drop,
         (long)s_stat_ul_peak_max,
+        (long)s_stat_ul_peak_recent,
         (unsigned long)s_stat_mic_out_ok,
         (unsigned long)s_stat_mic_out_empty
     );
@@ -911,18 +917,22 @@ static void udp_rx_task(void *arg) {
             taskENTER_CRITICAL(&s_uplink_mux);
             ul_q = s_uplink_cnt;
             taskEXIT_CRITICAL(&s_uplink_mux);
-            char diag[320];
+            char diag[384];
+            int mic_muted = (s_uac_mic_mute[0] || s_uac_mic_mute[1]) ? 1 : 0;
             int dn = snprintf(
                 diag, sizeof(diag),
-                "{\"mode\":\"usb\",\"usb\":%d,\"spk\":%d,\"mic\":%d,\"peer\":%d,\"dl\":%lu,\"tx\":%lu,\"ul\":%lu,\"pk\":%ld,\"mo\":%lu,\"me\":%lu,\"q\":%u}",
+                "{\"mode\":\"usb\",\"usb\":%d,\"spk\":%d,\"mic\":%d,\"mm\":%d,\"peer\":%d,\"dl\":%lu,\"tx\":%lu,\"ul\":%lu,\"ul_drop\":%lu,\"pk\":%ld,\"pk_now\":%ld,\"mo\":%lu,\"me\":%lu,\"q\":%u}",
                 s_usb_mounted ? 1 : 0,
                 s_spk_active ? 1 : 0,
                 s_mic_active ? 1 : 0,
+                mic_muted,
                 s_has_udp_peer ? 1 : 0,
                 (unsigned long)s_stat_dl_in,
                 (unsigned long)s_stat_udp_tx,
                 (unsigned long)s_stat_ul_rx,
+                (unsigned long)s_stat_ul_drop,
                 (long)s_stat_ul_peak_max,
+                (long)s_stat_ul_peak_recent,
                 (unsigned long)s_stat_mic_out_ok,
                 (unsigned long)s_stat_mic_out_empty,
                 (unsigned)ul_q
@@ -949,8 +959,10 @@ static void udp_rx_task(void *arg) {
             uint8_t flags = rx_pkt[3];
             uint16_t seq = (uint16_t)rx_pkt[4] | ((uint16_t)rx_pkt[5] << 8);
             if (s_has_udp_rx_seq) {
+                bool stream_restarted = (seq < 4U && s_udp_rx_seq >= 4U);
                 int16_t delta = (int16_t)(seq - s_udp_rx_seq);
-                if (delta <= 0 && delta > -100) {
+                if (!stream_restarted && delta <= 0 && delta > -8) {
+                    s_stat_ul_drop++;
                     continue;
                 }
             }
@@ -1070,6 +1082,7 @@ static void tcp_status_task(void *arg) {
             taskEXIT_CRITICAL(&s_uplink_mux);
             int32_t peak = s_stat_ul_peak;
             s_stat_ul_peak = 0;
+            s_stat_ul_peak_recent = peak;
             ESP_LOGI(TAG, "USB usb=%d spk=%d mic=%d dl_in=%lu udp_tx=%lu | ul_rx=%lu peak=%ld mic_ok=%lu mic_empty=%lu q=%u",
                      s_usb_mounted ? 1 : 0,
                      s_spk_active ? 1 : 0,

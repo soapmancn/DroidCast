@@ -192,11 +192,8 @@ private final class VoiceUDPTransport {
 
     func setMicStreamingEnabled(_ enabled: Bool) {
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.micStreamingEnabled != enabled else { return }
             self.micStreamingEnabled = enabled
-            if enabled {
-                self.ulTxSeq = 0
-            }
         }
     }
 

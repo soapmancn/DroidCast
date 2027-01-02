@@ -274,6 +274,7 @@ final class RemoteControlViewModel: ObservableObject {
     func handleForegroundReturn() {
         guard let device = lastDevice else { return }
         playerView.recoverAfterForeground()
+        voiceBridge.restoreVoiceAudioSessionIfActive()
         if lastEnableAudio {
             audioPlayer.restartIfNeeded()
         }
